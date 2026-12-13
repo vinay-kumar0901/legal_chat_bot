@@ -12,6 +12,10 @@ LegalGPT is an educational retrieval-augmented chatbot that searches a supplied 
 - PNG/JPG/JPEG/WEBP OCR, PDF text extraction, DOCX extraction, and optional legacy DOC extraction with `antiword`.
 - Optional Ollama vision model for image understanding beyond OCR.
 - Retrieval threshold configurable through `RAG_SIMILARITY_THRESHOLD`.
+- ChatGPT-style token streaming in the browser using Server-Sent Events (SSE).
+- Bounded concurrent generation across separate chats, with turns serialized within each chat.
+- Concurrent attachment extraction using worker threads, plus a configurable process pool for CPU-heavy image OCR.
+- Stop-generation control and explicit stream error handling.
 - Local command-line chatbot and dataset/index rebuild scripts.
 
 ## Project files
@@ -55,6 +59,8 @@ ollama pull llama3.2:3b
 
 The default settings use `llama3.2:3b` at `http://localhost:11434`. If you change `OLLAMA_MODEL`, pull that exact model first. Set `OLLAMA_VISION_MODEL` only if you have downloaded a compatible vision model.
 
+`MAX_CONCURRENT_GENERATIONS=2` limits simultaneous model generations per FastAPI worker. Start at 2 and increase only after measuring available RAM/VRAM. `OCR_PROCESS_WORKERS=1` runs image OCR in a separate process; set it to `0` to disable the process pool. PDF/DOCX extraction is dispatched to worker threads. These settings improve responsiveness and throughput; they do not guarantee that one model response itself generates faster.
+
 `COOKIE_SECURE=false` is suitable for local HTTP development. Set it to `true` when the application is served over HTTPS. Do not expose this application publicly without adding real authentication, authorization, CSRF protections, HTTPS, rate limits, and appropriate data-retention controls. A browser cookie separates browser sessions; it is not account-level authentication.
 
 ## 3. Install dependencies
@@ -97,7 +103,9 @@ The builder writes a complete staging index, verifies it, and then switches it i
 uvicorn app:app --host 127.0.0.1 --port 8000
 ```
 
-Open http://127.0.0.1:8000. The `/healthz` endpoint reports whether the Ollama model was available when the server started. If Ollama was unavailable, start it and restart the FastAPI process.
+Open http://127.0.0.1:8000. The browser receives generated answer chunks as they are produced (SSE), instead of waiting for the complete answer. Separate chats can generate concurrently up to `MAX_CONCURRENT_GENERATIONS`; messages within the same chat are processed in order. The `/healthz` endpoint reports whether the Ollama model was available when the server started. If Ollama was unavailable, start it and restart the FastAPI process.
+
+**Ollama server parallelism:** The application semaphore limits how many generations it submits, but Ollama must also be configured to run them in parallel. Set `OLLAMA_NUM_PARALLEL=2` in the environment of the Ollama server process before starting/restarting Ollama. On Windows, close Ollama completely, set the environment variable in Windows environment settings (or launch the server from a terminal with that variable set), then restart it. On a Linux/Colab shell, export it before `ollama serve`. Ollama may queue requests if its own parallel capacity is lower than the application limit. Parallel generations consume additional RAM/VRAM; begin with 2 and monitor resource use.
 
 Chat records are stored in `legalgpt.sqlite3` beside the application by default. Set `LEGALGPT_DB_PATH` to use another path. Back up this database if you need to retain chat history. In Colab, the runtime filesystem is temporary and may be erased when the runtime resets.
 
@@ -118,7 +126,7 @@ Commands: `refresh`, `clear`, `sources`, and `exit`. The terminal session histor
 | DOCX | Paragraph and table text extraction |
 | DOC | `antiword` if installed |
 
-Defaults: up to 5 files per message and 15 MB per file. Adjust `MAX_FILES`, `MAX_FILE_BYTES`, and `MAX_ATTACHMENT_TEXT` in `.env` if required. OCR and extracted text can be incomplete; scanned PDFs may require OCR software beyond the current PDF text extractor.
+Defaults: up to 5 files per message and 15 MB per file. Independent files are extracted concurrently; blocking document extraction uses threads and image OCR can use separate processes. Adjust `MAX_FILES`, `MAX_FILE_BYTES`, and `MAX_ATTACHMENT_TEXT` in `.env` if required. OCR and extracted text can be incomplete; scanned PDFs may require OCR software beyond the current PDF text extractor.
 
 Uploaded file content is treated as untrusted context in the model prompt. This reduces prompt-injection risk but is not a security boundary or a guarantee that a model cannot be manipulated. Do not upload confidential documents to shared/public deployments.
 

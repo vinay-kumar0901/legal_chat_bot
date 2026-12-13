@@ -1,21 +1,22 @@
-"""LegalGPT FastAPI application with cookie-scoped chat sessions."""
+"""LegalGPT FastAPI application with SSE streaming and bounded concurrency."""
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import mimetypes
 import os
 import sqlite3
+from concurrent.futures import ProcessPoolExecutor
 import subprocess
 import tempfile
-import threading
 import uuid
 from contextlib import asynccontextmanager, contextmanager
 from io import BytesIO
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, UploadFile, File, Form, Request
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
@@ -27,14 +28,25 @@ UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 MAX_FILE_BYTES = int(os.getenv("MAX_FILE_BYTES", str(15 * 1024 * 1024)))
 MAX_FILES = int(os.getenv("MAX_FILES", "5"))
 MAX_TOTAL_TEXT = int(os.getenv("MAX_ATTACHMENT_TEXT", "60000"))
+MAX_CONCURRENT_GENERATIONS = max(1, int(os.getenv("MAX_CONCURRENT_GENERATIONS", "2")))
+OCR_PROCESS_WORKERS = max(0, int(os.getenv("OCR_PROCESS_WORKERS", "1")))
+_ocr_pool = ProcessPoolExecutor(max_workers=OCR_PROCESS_WORKERS) if OCR_PROCESS_WORKERS else None
 COOKIE_NAME = "legalgpt_sid"
 COOKIE_SECURE = os.getenv("COOKIE_SECURE", "false").lower() == "true"
 ALLOWED = {".png": "image", ".jpg": "image", ".jpeg": "image", ".webp": "image", ".pdf": "pdf", ".docx": "docx", ".doc": "doc"}
 
+_runtime = None
+_runtime_error = None
+_generation_semaphore = asyncio.Semaphore(MAX_CONCURRENT_GENERATIONS)
+_chat_locks: dict[str, asyncio.Lock] = {}
+_chat_locks_guard = asyncio.Lock()
+
+
 @asynccontextmanager
 async def lifespan(application):
-    global _runtime, _runtime_error
+    global _runtime, _runtime_error, _generation_semaphore
     init_db()
+    _generation_semaphore = asyncio.Semaphore(MAX_CONCURRENT_GENERATIONS)
     try:
         from chatbot import check_ollama, create_llm, create_vision_llm
         check_ollama()
@@ -45,11 +57,8 @@ async def lifespan(application):
     yield
 
 
-app = FastAPI(title="LegalGPT", version="5.0", lifespan=lifespan)
+app = FastAPI(title="LegalGPT", version="6.0", lifespan=lifespan)
 app.mount("/static", StaticFiles(directory=str(BASE / "static")), name="static")
-_llm_lock = threading.Lock()
-_runtime = None
-_runtime_error = None
 
 
 @contextmanager
@@ -91,7 +100,6 @@ def init_db():
         cols = {row["name"] for row in db.execute("PRAGMA table_info(messages)")}
         if "attachments" not in cols:
             db.execute("ALTER TABLE messages ADD COLUMN attachments TEXT NOT NULL DEFAULT '[]'")
-
 
 
 @app.middleware("http")
@@ -139,10 +147,43 @@ def extract_image_ocr(data: bytes) -> str:
         return "[OCR unavailable or no readable text detected.]"
 
 
+def _ocr_worker(data: bytes) -> str:
+    """Top-level function so it can be executed safely in a spawned worker process."""
+    return extract_image_ocr(data)
+
+
+def _extract_attachment(filename: str, ext: str, data: bytes):
+    """Synchronous extraction runs in Starlette's worker thread pool, not the event loop."""
+    kind, extracted, image_url = ALLOWED[ext], "", None
+    if kind == "pdf":
+        extracted = extract_pdf(data)
+    elif kind == "docx":
+        extracted = extract_docx(data)
+    elif kind == "doc":
+        with tempfile.NamedTemporaryFile(suffix=".doc", dir=UPLOAD_DIR, delete=False) as tmp:
+            tmp.write(data)
+            temp_path = Path(tmp.name)
+        try:
+            result = subprocess.run(["antiword", str(temp_path)], capture_output=True, text=True,
+                                    timeout=20, check=False)
+            if result.returncode:
+                raise ValueError("antiword could not read this document")
+            extracted = result.stdout
+        finally:
+            temp_path.unlink(missing_ok=True)
+    else:
+        mime = mimetypes.guess_type(filename)[0] or "image/jpeg"
+        image_url = f"data:{mime};base64,{base64.b64encode(data).decode('ascii')}"
+        extracted = ""  # OCR is dispatched separately to the process pool when enabled.
+    return {"name": filename, "type": kind, "size": len(data),
+            "text": extracted[:MAX_TOTAL_TEXT], "image_url": image_url}
+
+
 async def process_upload(upload: UploadFile):
     filename = Path(upload.filename or "attachment").name
     ext = Path(filename).suffix.lower()
     if ext not in ALLOWED:
+        await upload.close()
         raise HTTPException(400, f"Unsupported file type: {filename}. Use PNG/JPG/WEBP, PDF, DOCX or DOC.")
     data = await upload.read(MAX_FILE_BYTES + 1)
     await upload.close()
@@ -150,34 +191,33 @@ async def process_upload(upload: UploadFile):
         raise HTTPException(400, f"{filename} is empty.")
     if len(data) > MAX_FILE_BYTES:
         raise HTTPException(413, f"{filename} exceeds the {MAX_FILE_BYTES // (1024 * 1024)} MB per-file limit.")
-    kind, extracted, image_url = ALLOWED[ext], "", None
     try:
-        if kind == "pdf":
-            extracted = extract_pdf(data)
-        elif kind == "docx":
-            extracted = extract_docx(data)
-        elif kind == "doc":
-            with tempfile.NamedTemporaryFile(suffix=".doc", dir=UPLOAD_DIR, delete=False) as tmp:
-                tmp.write(data)
-                temp_path = Path(tmp.name)
-            try:
-                result = subprocess.run(["antiword", str(temp_path)], capture_output=True, text=True, timeout=20, check=False)
-                if result.returncode:
-                    raise ValueError("antiword could not read this document")
-                extracted = result.stdout
-            finally:
-                temp_path.unlink(missing_ok=True)
-        else:
-            mime = mimetypes.guess_type(filename)[0] or "image/jpeg"
-            image_url = f"data:{mime};base64,{base64.b64encode(data).decode('ascii')}"
-            extracted = extract_image_ocr(data)
+        result = await run_in_threadpool(_extract_attachment, filename, ext, data)
+        if ext in {".png", ".jpg", ".jpeg", ".webp"}:
+            if _ocr_pool is not None:
+                result["text"] = (await asyncio.get_running_loop().run_in_executor(_ocr_pool, _ocr_worker, data))[:MAX_TOTAL_TEXT]
+            else:
+                result["text"] = (await run_in_threadpool(extract_image_ocr, data))[:MAX_TOTAL_TEXT]
+        return result
     except FileNotFoundError as exc:
         raise HTTPException(400, "Legacy .doc support requires antiword; alternatively upload a .docx file.") from exc
     except HTTPException:
         raise
     except Exception as exc:
         raise HTTPException(400, f"Could not read {filename}. Check that the file is valid and not password protected.") from exc
-    return {"name": filename, "type": kind, "size": len(data), "text": extracted[:MAX_TOTAL_TEXT], "image_url": image_url}
+
+
+async def get_chat_lock(chat_id: str) -> asyncio.Lock:
+    async with _chat_locks_guard:
+        return _chat_locks.setdefault(chat_id, asyncio.Lock())
+
+
+def safe_sources(sources):
+    return [{key: source.get(key) for key in ("reference", "category", "description", "similarity")} for source in sources]
+
+
+def sse(event: str, payload: dict) -> str:
+    return f"event: {event}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
 
 
 class ChatBody(BaseModel):
@@ -203,13 +243,16 @@ def home():
 
 @app.get("/healthz")
 def health():
-    return {"status": "ok" if _runtime is not None else "degraded", "service": "LegalGPT", "storage": "SQLite", "ollama_available": _runtime is not None, "detail": _runtime_error}
+    return {"status": "ok" if _runtime is not None else "degraded", "service": "LegalGPT",
+            "storage": "SQLite", "ollama_available": _runtime is not None,
+            "max_concurrent_generations": MAX_CONCURRENT_GENERATIONS, "detail": _runtime_error}
 
 
 @app.get("/api/chats")
 def list_chats(request: Request):
     with connect() as db:
-        rows = db.execute("SELECT id,title,created_at,updated_at FROM chats WHERE session_id=? ORDER BY updated_at DESC", (request.state.session_id,)).fetchall()
+        rows = db.execute("SELECT id,title,created_at,updated_at FROM chats WHERE session_id=? ORDER BY updated_at DESC",
+                          (request.state.session_id,)).fetchall()
     return [dict(row) for row in rows]
 
 
@@ -243,56 +286,85 @@ def get_messages(chat_id: str, request: Request):
     get_chat(chat_id, request.state.session_id)
     with connect() as db:
         rows = db.execute("SELECT role,content,sources,attachments FROM messages WHERE chat_id=? ORDER BY id", (chat_id,)).fetchall()
-    return [{"role": row["role"], "content": row["content"], "sources": json.loads(row["sources"]), "attachments": json.loads(row["attachments"] or "[]")} for row in rows]
+    return [{"role": row["role"], "content": row["content"], "sources": json.loads(row["sources"]),
+             "attachments": json.loads(row["attachments"] or "[]")} for row in rows]
 
 
 @app.post("/api/chats/{chat_id}/ask")
 async def ask(chat_id: str, request: Request, question: str = Form(""), files: list[UploadFile] = File(default=[])):
+    """Stream token events over SSE. Existing URL is retained for frontend compatibility."""
     get_chat(chat_id, request.state.session_id)
     question = question.strip()
     if len(files) > MAX_FILES:
+        for upload in files:
+            await upload.close()
         raise HTTPException(400, f"Attach up to {MAX_FILES} files per message.")
     if not question and not files:
         raise HTTPException(400, "Enter a question or attach a file.")
-    processed = []
     try:
-        for upload in files:
-            processed.append(await process_upload(upload))
-        attachment_text = []
-        for item in processed:
-            label = "Image" if item["type"] == "image" else "Document"
-            attachment_text.append(f"{label}: {item['name']}\n{item['text'] or '[No extractable text found]'}")
-        combined_attachment_text = "\n\n".join(attachment_text)[:MAX_TOTAL_TEXT]
-        user_content = question or "Please analyse the attached file(s)."
-        if attachment_text:
-            user_content += "\n\n[ATTACHED FILE CONTENT]\n" + combined_attachment_text
-        metadata = [{"name": x["name"], "type": x["type"], "size": x["size"]} for x in processed]
-        image_urls = [x["image_url"] for x in processed if x["image_url"]]
-        with connect() as db:
-            rows = db.execute("SELECT role,content FROM messages WHERE chat_id=? ORDER BY id DESC LIMIT 12", (chat_id,)).fetchall()
-            history = [dict(row) for row in reversed(rows)]
-        from chatbot import ask_legal_chatbot
-        from search_rag import search_legal_documents
-        llm, vision_llm = get_runtime()
-        with _llm_lock:
-            answer, sources = await run_in_threadpool(ask_legal_chatbot, question or "Please analyse the attached file(s).", history, search_legal_documents, llm,
-                                                       attachment_text=combined_attachment_text, image_urls=image_urls, vision_llm=vision_llm)
-        safe_sources = [{key: source.get(key) for key in ("reference", "category", "description", "similarity")} for source in sources]
-        with connect() as db:
-            db.execute("INSERT INTO messages(chat_id,role,content,attachments) VALUES(?,?,?,?)", (chat_id, "user", user_content, json.dumps(metadata, ensure_ascii=False)))
-            db.execute("INSERT INTO messages(chat_id,role,content,sources) VALUES(?,?,?,?)", (chat_id, "assistant", str(answer), json.dumps(safe_sources, ensure_ascii=False)))
-            count = db.execute("SELECT COUNT(*) FROM messages WHERE chat_id=?", (chat_id,)).fetchone()[0]
-            if count <= 2:
-                title = (question or (metadata[0]["name"] if metadata else "New chat"))[:55]
-                db.execute("UPDATE chats SET title=?,updated_at=CURRENT_TIMESTAMP WHERE id=?", (title, chat_id))
-            else:
-                db.execute("UPDATE chats SET updated_at=CURRENT_TIMESTAMP WHERE id=?", (chat_id,))
-        return {"answer": str(answer), "sources": safe_sources, "attachments": metadata}
-    except HTTPException:
-        raise
-    except Exception as exc:
-        # The user turn is persisted only after successful generation, so failed requests can be retried.
-        raise HTTPException(503, f"AI request failed ({type(exc).__name__}). Check the Ollama service and RAG index.") from exc
-    finally:
+        # Independent file extraction is concurrent; each blocking extractor runs in a worker thread.
+        processed = await asyncio.gather(*(process_upload(upload) for upload in files)) if files else []
+    except Exception:
         for upload in files:
             await upload.close()
+        raise
+    attachment_parts = []
+    for item in processed:
+        label = "Image" if item["type"] == "image" else "Document"
+        attachment_parts.append(f"{label}: {item['name']}\n{item['text'] or '[No extractable text found]'}")
+    combined_attachment_text = "\n\n".join(attachment_parts)[:MAX_TOTAL_TEXT]
+    user_content = question or "Please analyse the attached file(s)."
+    if attachment_parts:
+        user_content += "\n\n[ATTACHED FILE CONTENT]\n" + combined_attachment_text
+    metadata = [{"name": x["name"], "type": x["type"], "size": x["size"]} for x in processed]
+    image_urls = [x["image_url"] for x in processed if x["image_url"]]
+    llm, vision_llm = get_runtime()
+    from chatbot import astream_legal_chatbot
+    from search_rag import search_legal_documents
+    chat_lock = await get_chat_lock(chat_id)
+
+    async def generate():
+        async with chat_lock:  # serialize turns within one chat, not across different users/chats
+            async with _generation_semaphore:
+                answer_parts, sources = [], []
+                try:
+                    with connect() as db:
+                        rows = db.execute("SELECT role,content FROM messages WHERE chat_id=? ORDER BY id DESC LIMIT 12", (chat_id,)).fetchall()
+                        history = [dict(row) for row in reversed(rows)]
+                        db.execute("INSERT INTO messages(chat_id,role,content,attachments) VALUES(?,?,?,?)",
+                                   (chat_id, "user", user_content, json.dumps(metadata, ensure_ascii=False)))
+                    yield sse("meta", {"attachments": metadata})
+                    # Retrieval uses CPU/IO-bound synchronous FAISS code; keep it off the event loop.
+                    # astream_legal_chatbot executes retrieval before its first yielded token, so run its
+                    # retrieval setup in the generator's async task and let LangChain stream asynchronously.
+                    async for chunk, found_sources in astream_legal_chatbot(
+                        question or "Please analyse the attached file(s).", history,
+                        search_legal_documents, llm, attachment_text=combined_attachment_text,
+                        image_urls=image_urls, vision_llm=vision_llm
+                    ):
+                        if found_sources and not sources:
+                            sources = safe_sources(found_sources)
+                        if chunk:
+                            answer_parts.append(chunk)
+                            yield sse("token", {"text": chunk})
+                    answer = "".join(answer_parts)
+                    with connect() as db:
+                        db.execute("INSERT INTO messages(chat_id,role,content,sources) VALUES(?,?,?,?)",
+                                   (chat_id, "assistant", answer, json.dumps(sources, ensure_ascii=False)))
+                        count = db.execute("SELECT COUNT(*) FROM messages WHERE chat_id=?", (chat_id,)).fetchone()[0]
+                        if count <= 2:
+                            title = (question or (metadata[0]["name"] if metadata else "New chat"))[:55]
+                            db.execute("UPDATE chats SET title=?,updated_at=CURRENT_TIMESTAMP WHERE id=?", (title, chat_id))
+                        else:
+                            db.execute("UPDATE chats SET updated_at=CURRENT_TIMESTAMP WHERE id=?", (chat_id,))
+                    yield sse("sources", {"sources": sources})
+                    yield sse("done", {"status": "completed"})
+                except asyncio.CancelledError:
+                    # Client disconnected/stopped: do not save an incomplete assistant answer as complete.
+                    raise
+                except Exception as exc:
+                    yield sse("error", {"message": f"AI request failed ({type(exc).__name__}). Check Ollama and the RAG index."})
+
+    return StreamingResponse(generate(), media_type="text/event-stream", headers={
+        "Cache-Control": "no-cache, no-transform", "Connection": "keep-alive", "X-Accel-Buffering": "no"
+    })
