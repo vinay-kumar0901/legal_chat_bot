@@ -16,7 +16,7 @@ jobs:
 
       - name: Extract updated repository
         run: |
-          if [ ! -f "LegalGPT_Updated_Repository.zip" ]; then
+          if [ ! -f "LegalGPT_GitHub_Updated.zip" ]; then
             echo "Updated ZIP file not found."
             exit 1
           fi
