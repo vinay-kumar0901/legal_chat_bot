@@ -16,52 +16,397 @@
 <div class="composer"><input id="fileInput" type="file" accept="image/png,image/jpeg,image/webp,.pdf,.doc,.docx" multiple hidden><button id="attach" class="attach-btn" title="Attach files" aria-label="Attach files">＋</button><textarea id="question" rows="1" placeholder="Message LegalGPT..."></textarea><button id="stop" class="stop" hidden>■ Stop</button><button id="send" class="send">➤</button></div><div class="foot">Legal information only, not legal advice. Verify current law with a qualified lawyer.</div></div>
 </main></div>
 <script>
-const $=id=>document.getElementById(id);let activeChat=null,busy=false,selectedFiles=[],streamController=null;
-async function api(path,opts={}){let headers={...(opts.headers||{})};if(!(opts.body instanceof FormData))headers['Content-Type']='application/json';let r=await fetch(path,{...opts,headers,credentials:'same-origin'});let d={};try{d=await r.json()}catch{}if(!r.ok)throw new Error(d.detail||'Request failed');return d}
-function welcome(){$('messages').innerHTML='<div class="welcome"><div style="font-size:42px">⚖️</div><h1>How can I help you today?</h1><p style="color:#aaa">Ask about legal records or attach a document or image.</p></div>'}
-function renderMessages(items){let root=$('messages');root.replaceChildren();if(!items.length){welcome();return}
-for(let item of items){let row=document.createElement('article');row.className='msg';let role=document.createElement('div');role.className='role';role.textContent=item.role==='user'?'You':'⚖️';let body=document.createElement('div');body.className='body';let content=item.content||'';if(item.role==='user'&&content.includes('\n\n[ATTACHED FILE CONTENT]'))content=content.split('\n\n[ATTACHED FILE CONTENT]')[0];body.textContent=content;row.append(role,body);
-if(item.attachments?.length){let tags=document.createElement('div');tags.className='attached-list';for(let f of item.attachments){let t=document.createElement('span');t.className='attached-tag';t.textContent=(f.type==='image'?'🖼 ':'📄 ')+f.name;tags.append(t)}body.append(tags)}
-if(item.sources?.length){let wrap=document.createElement('div');wrap.className='sources';wrap.textContent='Retrieved legal records';for(let s of item.sources){let card=document.createElement('div');card.className='source';card.textContent=(s.reference||'Reference not specified')+'\n'+(s.category||'')+'\n'+(s.description||'');wrap.append(card)}body.append(wrap)}root.append(row)}
-root.scrollTop=root.scrollHeight}
-function renderPreview(){let root=$('filePreview');root.replaceChildren();selectedFiles.forEach((file,index)=>{let chip=document.createElement('div');chip.className='file-chip';if(file.type.startsWith('image/')){let img=document.createElement('img');img.src=URL.createObjectURL(file);chip.append(img)}else{let icon=document.createElement('span');icon.textContent='📄';icon.style.fontSize='25px';chip.append(icon)}let name=document.createElement('span');name.className='fname';name.textContent=file.name;name.title=file.name;let remove=document.createElement('button');remove.className='remove-file';remove.textContent='×';remove.title='Remove '+file.name;remove.onclick=()=>{selectedFiles.splice(index,1);renderPreview()};chip.append(name,remove);root.append(chip)})}
-async function loadChats(){let chats=await api('/api/chats');let list=$('chatList');list.replaceChildren();for(let c of chats){let row=document.createElement('div');row.className='chat';let open=document.createElement('button');open.textContent=c.title;open.className=c.id===activeChat?'active':'';open.onclick=()=>openChat(c.id);let del=document.createElement('button');del.textContent='×';del.className='del';del.title='Delete chat';del.onclick=async()=>{if(!confirm('Delete this conversation?'))return;await api('/api/chats/'+c.id,{method:'DELETE'});if(activeChat===c.id){activeChat=null;welcome()}await loadChats()};row.append(open,del);list.append(row)}}
-async function newChat(){let c=await api('/api/chats',{method:'POST',body:JSON.stringify({title:'New chat'})});activeChat=c.id;renderMessages([]);await loadChats()}
-async function openChat(id){activeChat=id;let items=await api('/api/chats/'+id+'/messages');renderMessages(items);await loadChats()}
-function addLiveMessage(role,text=''){let row=document.createElement('article');row.className='msg';let label=document.createElement('div');label.className='role';label.textContent=role==='user'?'You':'⚖️';let body=document.createElement('div');body.className='body';body.textContent=text;row.append(label,body);$('messages').append(row);$('messages').scrollTop=$('messages').scrollHeight;return body}
-function showSources(body,sources){if(!sources?.length)return;let wrap=document.createElement('div');wrap.className='sources';wrap.textContent='Retrieved legal records';for(let source of sources){let card=document.createElement('div');card.className='source';card.textContent=(source.reference||'Reference not specified')+'\n'+(source.category||'')+'\n'+(source.description||'');wrap.append(card)}body.append(wrap)}
-async function send(){
- let q=$('question').value.trim();if(q.length>4000){alert('Your question must be 4,000 characters or fewer.');return}if((!q&&!selectedFiles.length)||busy)return;
- if(selectedFiles.length>5){alert('Attach up to 5 files per message.');return}if(selectedFiles.reduce((n,f)=>n+f.size,0)>30*1024*1024){alert('Combined attachments must be 30 MB or less.');return}
- if(!activeChat)await newChat();
- busy=true;$('send').disabled=true;$('attach').disabled=true;$('stop').hidden=false;
- $('status').textContent='Preparing…';
- const submittedFiles=[...selectedFiles];
- const userBody=addLiveMessage('user',q||'Please analyse the attached file(s).');
- if(submittedFiles.length){let tags=document.createElement('div');tags.className='attached-list';for(let file of submittedFiles){let tag=document.createElement('span');tag.className='attached-tag';tag.textContent=(file.type.startsWith('image/')?'🖼 ':'📄 ')+file.name;tags.append(tag)}userBody.append(tags)}
- const assistantBody=addLiveMessage('assistant','');assistantBody.textContent='Thinking…';
- try{
-  let form=new FormData();form.append('question',q);submittedFiles.forEach(file=>form.append('files',file));
-  streamController=new AbortController();
-  const response=await fetch('/api/chats/'+activeChat+'/ask',{method:'POST',body:form,credentials:'same-origin',signal:streamController.signal,headers:{'Accept':'text/event-stream'}});
-  if(!response.ok){let detail='Request failed';try{let err=await response.json();detail=err.detail||detail}catch{}throw new Error(detail)}
-  if(!response.body)throw new Error('Streaming is not supported by this browser.');
-  assistantBody.textContent='';$('status').textContent='Thinking…';
-  const reader=response.body.getReader(),decoder=new TextDecoder();let buffer='',completed=false,sources=[];
-  async function handleEvent(block){let event='message',data='';for(const line of block.split(/\r?\n/)){if(line.startsWith('event:'))event=line.slice(6).trim();else if(line.startsWith('data:'))data+=line.slice(5).trim()}if(!data)return;let payload;try{payload=JSON.parse(data)}catch{return}
-   if(event==='token'){assistantBody.textContent+=payload.text||'';$('messages').scrollTop=$('messages').scrollHeight}
-   else if(event==='sources'){sources=payload.sources||[]}
-   else if(event==='error'){throw new Error(payload.message||'AI generation failed')}
-   else if(event==='done'){completed=true;showSources(assistantBody,sources);$('status').textContent='Ready'}
+'use strict';
+const $ = (id) => document.getElementById(id);
+let activeChat = null;
+let busy = false;
+let selectedFiles = [];
+let streamController = null;
+
+async function readResponse(response) {
+  const raw = await response.text();
+  let payload = {};
+  if (raw) {
+    try { payload = JSON.parse(raw); }
+    catch { payload = { detail: raw.slice(0, 1200) }; }
   }
-  while(true){const {value,done}=await reader.read();if(done)break;buffer+=decoder.decode(value,{stream:true});let parts=buffer.split(/\r?\n\r?\n/);buffer=parts.pop()||'';for(const part of parts)await handleEvent(part)}
-  if(buffer.trim())await handleEvent(buffer);
-  if(!completed)throw new Error('The response ended before generation completed. You can retry your question.');
-  $('question').value='';selectedFiles=[];renderPreview();await loadChats();
- }catch(error){if(error.name==='AbortError'){$('status').textContent='Generation stopped';if(!assistantBody.textContent)assistantBody.textContent='Generation stopped.'}else{assistantBody.textContent+=(assistantBody.textContent?'\n\n':'')+'Error: '+error.message;$('status').textContent='Error'}}
- finally{busy=false;streamController=null;$('send').disabled=false;$('attach').disabled=false;$('stop').hidden=true;if($('status').textContent==='Thinking…')$('status').textContent='Ready'}
+  if (!response.ok) {
+    throw new Error(payload.detail || payload.message || `Request failed (${response.status})`);
+  }
+  return payload;
 }
-function stopGeneration(){if(streamController)streamController.abort()}
-$('attach').onclick=()=>$('fileInput').click();$('fileInput').addEventListener('change',e=>{let incoming=Array.from(e.target.files||[]);for(let f of incoming){if(selectedFiles.length>=5){alert('You can attach up to 5 files per message.');break}if(f.size>15*1024*1024){alert(f.name+' is larger than 15 MB and was skipped.');continue}if(selectedFiles.reduce((n,x)=>n+x.size,0)+f.size>30*1024*1024){alert('Combined attachments cannot exceed 30 MB.');continue}if(!selectedFiles.some(x=>x.name===f.name&&x.size===f.size))selectedFiles.push(f)}e.target.value='';renderPreview()});
-$('newChat').onclick=newChat;$('send').onclick=send;$('stop').onclick=stopGeneration;$('question').addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();send()}});api('/healthz').then(health=>{if(health.status!=='ok')$('status').textContent='Ollama unavailable';return loadChats()}).catch(e=>{$('status').textContent=e.message});
+
+async function api(path, options = {}) {
+  const headers = { ...(options.headers || {}) };
+  if (!(options.body instanceof FormData)) headers['Content-Type'] = 'application/json';
+  const response = await fetch(path, {
+    ...options,
+    headers,
+    credentials: 'same-origin'
+  });
+  return readResponse(response);
+}
+
+function setStatus(message) {
+  $('status').textContent = message;
+}
+
+function welcome() {
+  $('messages').innerHTML = '<div class="welcome"><div style="font-size:42px">⚖️</div><h1>How can I help you today?</h1><p style="color:#aaa">Ask about legal records or attach a document or image.</p></div>';
+}
+
+function renderMessages(items) {
+  const root = $('messages');
+  root.replaceChildren();
+  if (!items.length) { welcome(); return; }
+  for (const item of items) {
+    const row = document.createElement('article');
+    row.className = 'msg';
+    const role = document.createElement('div');
+    role.className = 'role';
+    role.textContent = item.role === 'user' ? 'You' : '⚖️';
+    const body = document.createElement('div');
+    body.className = 'body';
+    let content = item.content || '';
+    if (item.role === 'user' && content.includes('\n\n[ATTACHED FILE CONTENT]')) {
+      content = content.split('\n\n[ATTACHED FILE CONTENT]')[0];
+    }
+    body.textContent = content;
+    row.append(role, body);
+    if (item.attachments?.length) {
+      const tags = document.createElement('div');
+      tags.className = 'attached-list';
+      for (const file of item.attachments) {
+        const tag = document.createElement('span');
+        tag.className = 'attached-tag';
+        tag.textContent = (file.type === 'image' ? '🖼 ' : '📄 ') + file.name;
+        tags.append(tag);
+      }
+      body.append(tags);
+    }
+    if (item.sources?.length) showSources(body, item.sources);
+    if (item.status && item.status !== 'completed') {
+      const state = document.createElement('div');
+      state.className = 'attached-tag';
+      state.textContent = `Message status: ${item.status}`;
+      body.append(state);
+    }
+    root.append(row);
+  }
+  root.scrollTop = root.scrollHeight;
+}
+
+function renderPreview() {
+  const root = $('filePreview');
+  root.replaceChildren();
+  selectedFiles.forEach((file, index) => {
+    const chip = document.createElement('div');
+    chip.className = 'file-chip';
+    if (file.type.startsWith('image/')) {
+      const img = document.createElement('img');
+      img.src = URL.createObjectURL(file);
+      chip.append(img);
+    } else {
+      const icon = document.createElement('span');
+      icon.textContent = '📄';
+      icon.style.fontSize = '25px';
+      chip.append(icon);
+    }
+    const name = document.createElement('span');
+    name.className = 'fname';
+    name.textContent = file.name;
+    name.title = file.name;
+    const remove = document.createElement('button');
+    remove.className = 'remove-file';
+    remove.type = 'button';
+    remove.textContent = '×';
+    remove.title = 'Remove ' + file.name;
+    remove.onclick = () => { selectedFiles.splice(index, 1); renderPreview(); };
+    chip.append(name, remove);
+    root.append(chip);
+  });
+}
+
+async function loadChats() {
+  const chats = await api('/api/chats');
+  const list = $('chatList');
+  list.replaceChildren();
+  for (const chat of chats) {
+    const row = document.createElement('div');
+    row.className = 'chat';
+    const open = document.createElement('button');
+    open.type = 'button';
+    open.textContent = chat.title;
+    open.className = chat.id === activeChat ? 'active' : '';
+    open.onclick = () => openChat(chat.id);
+    const del = document.createElement('button');
+    del.type = 'button';
+    del.textContent = '×';
+    del.className = 'del';
+    del.title = 'Delete chat';
+    del.onclick = async () => {
+      if (!confirm('Delete this conversation?')) return;
+      try {
+        await api('/api/chats/' + chat.id, { method: 'DELETE' });
+        if (activeChat === chat.id) { activeChat = null; welcome(); }
+        await loadChats();
+      } catch (error) { showNotice('Could not delete chat: ' + error.message); }
+    };
+    row.append(open, del);
+    list.append(row);
+  }
+}
+
+async function newChat() {
+  const chat = await api('/api/chats', {
+    method: 'POST',
+    body: JSON.stringify({ title: 'New chat' })
+  });
+  if (!chat || !chat.id) throw new Error('The server created no chat ID. Refresh the page and try again.');
+  activeChat = chat.id;
+  renderMessages([]);
+  // Chat creation is complete even if refreshing the sidebar fails.
+  try { await loadChats(); } catch (error) { setStatus('Chat created; history refresh failed'); }
+  return chat;
+}
+
+async function openChat(id) {
+  try {
+    const items = await api('/api/chats/' + id + '/messages');
+    activeChat = id;
+    renderMessages(items);
+    await loadChats();
+  } catch (error) {
+    showNotice('Could not open this conversation: ' + error.message);
+    setStatus('Error');
+  }
+}
+
+function addLiveMessage(role, text = '') {
+  const row = document.createElement('article');
+  row.className = 'msg';
+  const label = document.createElement('div');
+  label.className = 'role';
+  label.textContent = role === 'user' ? 'You' : '⚖️';
+  const body = document.createElement('div');
+  body.className = 'body';
+  body.textContent = text;
+  row.append(label, body);
+  $('messages').append(row);
+  $('messages').scrollTop = $('messages').scrollHeight;
+  return body;
+}
+
+function showNotice(message) {
+  const notice = document.createElement('div');
+  notice.className = 'source';
+  notice.setAttribute('role', 'alert');
+  notice.style.border = '1px solid #a65b5b';
+  notice.style.color = '#ffdede';
+  notice.textContent = message;
+  $('messages').append(notice);
+  $('messages').scrollTop = $('messages').scrollHeight;
+}
+
+function showSources(body, sources) {
+  if (!sources?.length) return;
+  const wrap = document.createElement('div');
+  wrap.className = 'sources';
+  wrap.textContent = 'Retrieved legal records';
+  for (const source of sources) {
+    const card = document.createElement('div');
+    card.className = 'source';
+    card.textContent = (source.reference || 'Reference not specified') + '\n' +
+      (source.category || '') + '\n' + (source.description || '');
+    wrap.append(card);
+  }
+  body.append(wrap);
+}
+
+function parseSseBlock(block, onToken, onSources, onDone) {
+  let eventName = 'message';
+  const dataLines = [];
+  for (const line of block.split(/\r?\n/)) {
+    if (line.startsWith('event:')) eventName = line.slice(6).trim();
+    else if (line.startsWith('data:')) dataLines.push(line.slice(5).trimStart());
+  }
+  if (!dataLines.length) return;
+  let payload;
+  try { payload = JSON.parse(dataLines.join('\n')); }
+  catch { throw new Error('The server sent an invalid streaming event.'); }
+  if (eventName === 'token') onToken(payload.text || '');
+  else if (eventName === 'sources') onSources(payload.sources || []);
+  else if (eventName === 'error') throw new Error(payload.message || 'AI generation failed.');
+  else if (eventName === 'done') onDone();
+}
+
+async function send() {
+  const question = $('question').value.trim();
+  if (question.length > 4000) { alert('Your question must be 4,000 characters or fewer.'); return; }
+  if ((!question && !selectedFiles.length) || busy) return;
+  if (selectedFiles.length > 5) { alert('Attach up to 5 files per message.'); return; }
+  if (selectedFiles.some(file => file.size > 15 * 1024 * 1024)) {
+    alert('Each attachment must be 15 MB or less.'); return;
+  }
+  if (selectedFiles.reduce((total, file) => total + file.size, 0) > 30 * 1024 * 1024) {
+    alert('Combined attachments must be 30 MB or less.'); return;
+  }
+
+  busy = true;
+  $('send').disabled = true;
+  $('attach').disabled = true;
+  $('newChat').disabled = true;
+  $('stop').hidden = true;
+  setStatus('Preparing question…');
+  let assistantBody = null;
+  let userMessageAdded = false;
+  const submittedFiles = [...selectedFiles];
+
+  try {
+    // This operation is deliberately inside try/catch. Previously, a failure
+    // here stopped send() silently before any user-visible error was shown.
+    if (!activeChat) {
+      setStatus('Creating chat…');
+      await newChat();
+    }
+
+    const userBody = addLiveMessage('user', question || 'Please analyse the attached file(s).');
+    userMessageAdded = true;
+    if (submittedFiles.length) {
+      const tags = document.createElement('div');
+      tags.className = 'attached-list';
+      for (const file of submittedFiles) {
+        const tag = document.createElement('span');
+        tag.className = 'attached-tag';
+        tag.textContent = (file.type.startsWith('image/') ? '🖼 ' : '📄 ') + file.name;
+        tags.append(tag);
+      }
+      userBody.append(tags);
+    }
+    assistantBody = addLiveMessage('assistant', 'Connecting to LegalGPT…');
+
+    const form = new FormData();
+    form.append('question', question);
+    submittedFiles.forEach(file => form.append('files', file));
+    streamController = new AbortController();
+    $('stop').hidden = false;
+    setStatus('Sending question…');
+
+    const response = await fetch('/api/chats/' + encodeURIComponent(activeChat) + '/ask', {
+      method: 'POST',
+      body: form,
+      credentials: 'same-origin',
+      signal: streamController.signal,
+      headers: { Accept: 'text/event-stream' }
+    });
+
+    if (!response.ok) {
+      const raw = await response.text();
+      let message = raw || `Request failed (${response.status})`;
+      try { const errorPayload = JSON.parse(raw); message = errorPayload.detail || errorPayload.message || message; }
+      catch { /* Keep readable text response. */ }
+      throw new Error(message);
+    }
+    if (!response.body) throw new Error('This browser does not support streamed responses.');
+
+    assistantBody.textContent = '';
+    setStatus('Generating answer…');
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    let completed = false;
+    let sources = [];
+
+    const handleBlock = (block) => parseSseBlock(
+      block,
+      token => {
+        assistantBody.textContent += token;
+        $('messages').scrollTop = $('messages').scrollHeight;
+      },
+      found => { sources = found; },
+      () => {
+        completed = true;
+        showSources(assistantBody, sources);
+        setStatus('Ready');
+      }
+    );
+
+    while (true) {
+      const result = await reader.read();
+      if (result.done) break;
+      buffer += decoder.decode(result.value, { stream: true });
+      const blocks = buffer.split(/\r?\n\r?\n/);
+      buffer = blocks.pop() || '';
+      for (const block of blocks) handleBlock(block);
+    }
+    buffer += decoder.decode();
+    if (buffer.trim()) handleBlock(buffer);
+    if (!completed) throw new Error('The server closed the stream before completing the answer. Your question has been kept; you can retry.');
+
+    $('question').value = '';
+    selectedFiles = [];
+    renderPreview();
+    try { await loadChats(); } catch (error) { setStatus('Answer completed; chat list refresh failed'); }
+  } catch (error) {
+    if (error.name === 'AbortError') {
+      setStatus('Generation stopped');
+      if (assistantBody && !assistantBody.textContent) assistantBody.textContent = 'Generation stopped. You can ask again.';
+    } else {
+      setStatus('Request failed');
+      const message = 'Unable to send question: ' + (error.message || 'Unknown error');
+      if (assistantBody) assistantBody.textContent = message;
+      else showNotice(message);
+      // Keep the question and attachments in the composer so the user can retry.
+      console.error('LegalGPT send failed:', error);
+    }
+  } finally {
+    busy = false;
+    streamController = null;
+    $('send').disabled = false;
+    $('attach').disabled = false;
+    $('newChat').disabled = false;
+    $('stop').hidden = true;
+    if (userMessageAdded) $('messages').scrollTop = $('messages').scrollHeight;
+  }
+}
+
+function stopGeneration() {
+  if (streamController) streamController.abort();
+}
+
+$('attach').addEventListener('click', () => $('fileInput').click());
+$('fileInput').addEventListener('change', event => {
+  const incoming = Array.from(event.target.files || []);
+  for (const file of incoming) {
+    if (selectedFiles.length >= 5) { alert('You can attach up to 5 files per message.'); break; }
+    if (file.size > 15 * 1024 * 1024) { alert(file.name + ' is larger than 15 MB and was skipped.'); continue; }
+    if (selectedFiles.reduce((total, item) => total + item.size, 0) + file.size > 30 * 1024 * 1024) {
+      alert('Combined attachments cannot exceed 30 MB.'); continue;
+    }
+    if (!selectedFiles.some(item => item.name === file.name && item.size === file.size)) selectedFiles.push(file);
+  }
+  event.target.value = '';
+  renderPreview();
+});
+$('newChat').addEventListener('click', async () => {
+  if (busy) return;
+  try { await newChat(); setStatus('Ready'); }
+  catch (error) { setStatus('Could not create chat'); showNotice('Could not create a new chat: ' + error.message); }
+});
+$('send').addEventListener('click', send);
+$('stop').addEventListener('click', stopGeneration);
+$('question').addEventListener('keydown', event => {
+  if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); send(); }
+});
+
+(async function initialize() {
+  try {
+    const health = await api('/healthz');
+    setStatus(health.status === 'ok' ? 'Ready' : 'AI service unavailable');
+    await loadChats();
+  } catch (error) {
+    setStatus('Connection issue');
+    showNotice('LegalGPT could not load chat history: ' + error.message + '. You can still try sending a question.');
+  }
+})();
 </script></body></html>

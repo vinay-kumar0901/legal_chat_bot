@@ -267,3 +267,11 @@ Review the Actions log and repository diff before relying on the result. The rep
 ## Technology
 
 Python · FastAPI · Ollama · LangChain · Sentence Transformers · FAISS · BM25 · CrossEncoder · SQLite · Pandas · NumPy · Tesseract OCR · HTML/CSS/JavaScript · Google Colab
+
+## December 2026 Colab send-button fix
+
+The current frontend handles chat creation and request submission inside one visible error boundary. A failure while creating the first chat is now shown in the page instead of silently preventing the question from being sent. Streaming errors preserve the typed question for retry.
+
+The Colab notebook also sets `LEGALGPT_ALLOW_COLAB_PROXY=true`. This narrowly permits HTTPS origins ending in `.prod.r.colab.dev` for state-changing requests when running behind the Google Colab proxy. The setting is disabled by default outside the Colab notebook, and unrelated cross-origin requests remain blocked.
+
+After uploading this ZIP, rerun the Colab setup/startup cells so the updated notebook environment and backend code are active. Then hard-refresh the LegalGPT browser tab before testing.

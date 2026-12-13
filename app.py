@@ -38,6 +38,7 @@ MAX_CONCURRENT_GENERATIONS = max(1, int(os.getenv("MAX_CONCURRENT_GENERATIONS", 
 OCR_PROCESS_WORKERS = max(0, int(os.getenv("OCR_PROCESS_WORKERS", "1")))
 COOKIE_NAME = "legalgpt_sid"
 COOKIE_SECURE = os.getenv("COOKIE_SECURE", "false").lower() == "true"
+ALLOW_COLAB_PROXY = os.getenv("LEGALGPT_ALLOW_COLAB_PROXY", "false").lower() == "true"
 SESSION_SECRET = os.getenv("LEGALGPT_SESSION_SECRET", "").encode("utf-8") or secrets.token_bytes(32)
 ALLOWED = {".png": "image", ".jpg": "image", ".jpeg": "image", ".webp": "image",
            ".pdf": "pdf", ".docx": "docx", ".doc": "doc"}
@@ -149,9 +150,27 @@ async def browser_session(request: Request, call_next):
     # Enforce same-origin for browser state-changing requests when Origin is supplied.
     if request.method in {"POST", "PUT", "PATCH", "DELETE"}:
         origin = request.headers.get("origin")
+        fetch_site = request.headers.get("sec-fetch-site", "").lower()
+        if fetch_site == "cross-site":
+            return JSONResponse({"detail": "Cross-site request blocked."}, status_code=403)
         if origin:
             from urllib.parse import urlsplit
-            if urlsplit(origin).netloc != request.url.netloc:
+            parsed_origin = urlsplit(origin)
+            origin_host = (parsed_origin.netloc or "").lower()
+            request_hosts = {
+                (request.headers.get("host") or "").lower(),
+                request.url.netloc.lower(),
+            }
+            # Colab's public HTTPS proxy can forward requests to Uvicorn using an
+            # internal Host value. Permit only Google's Colab proxy hostname when
+            # explicitly enabled by the supplied Colab notebook.
+            colab_proxy_origin = (
+                ALLOW_COLAB_PROXY
+                and parsed_origin.scheme == "https"
+                and parsed_origin.hostname is not None
+                and parsed_origin.hostname.endswith(".prod.r.colab.dev")
+            )
+            if origin_host not in request_hosts and not colab_proxy_origin:
                 return JSONResponse({"detail": "Cross-origin request blocked."}, status_code=403)
     session_id = _valid_session(request.cookies.get(COOKIE_NAME))
     if not session_id:

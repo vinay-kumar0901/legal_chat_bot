@@ -58,3 +58,21 @@ python build_index.py
 Then create a verified `evaluation_dataset.jsonl` and run `python evaluate_rag.py`. Do not use guessed expected references.
 
 Finally, configure `.env`/Colab Secrets, start Ollama, and test the live app. A green GitHub Actions run verifies repository automation and CI tests; it does not prove the LLM service or legal answers are correct.
+
+## Preserve existing Docker and log files during ZIP replacement
+
+The replacement workflow is stored in `.github/`, and that directory is intentionally excluded from the ZIP sync. Before running the workflow, update the existing `.github/workflows/replace-from-zip.yml` in GitHub so the `rsync -a --delete` command includes these exclusions:
+
+```bash
+--exclude='Dockerfile*' \
+--exclude='dockerfile*' \
+--exclude='docker-compose*.yml' \
+--exclude='docker-compose*.yaml' \
+--exclude='compose*.yml' \
+--exclude='compose*.yaml' \
+--exclude='logs/' \
+--exclude='**/logs/**' \
+--exclude='*.log' \
+```
+
+Commit that workflow edit first. Then upload `LegalGPT_GitHub_Updated.zip` and run the replacement workflow. This is necessary because the running workflow does not replace files inside `.github/`.
