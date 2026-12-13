@@ -1,4 +1,6 @@
 import json
+import shutil
+import uuid
 from pathlib import Path
 
 import faiss
@@ -18,7 +20,7 @@ REQUIRED_COLUMNS = ["Jurisdictional Reference", "Type", "Description"]
 
 
 def main():
-    INDEX_DIR.mkdir(parents=True, exist_ok=True)
+    INDEX_DIR.parent.mkdir(parents=True, exist_ok=True)
 
     if not DATA_FILE.exists():
         raise FileNotFoundError(
@@ -88,10 +90,13 @@ def main():
     index = faiss.IndexFlatIP(embeddings.shape[1])
     index.add(embeddings)
 
-    # Write temporary files first, then replace the final files.
-    temp_index = INDEX_DIR / "legal.faiss.tmp"
-    temp_metadata = INDEX_DIR / "metadata.json.tmp"
-    temp_config = INDEX_DIR / "index_config.json.tmp"
+    # Build a complete staged directory so index and metadata stay in sync.
+    staging_dir = INDEX_DIR.parent / f"index.staging-{uuid.uuid4().hex}"
+    backup_dir = INDEX_DIR.parent / f"index.backup-{uuid.uuid4().hex}"
+    staging_dir.mkdir(parents=True, exist_ok=False)
+    temp_index = staging_dir / "legal.faiss"
+    temp_metadata = staging_dir / "metadata.json"
+    temp_config = staging_dir / "index_config.json"
 
     faiss.write_index(index, str(temp_index))
     with temp_metadata.open("w", encoding="utf-8") as file:
@@ -102,27 +107,36 @@ def main():
         "record_count": len(documents),
         "embedding_dimension": int(embeddings.shape[1]),
         "source_file": DATA_FILE.name,
+        "similarity_metric": "cosine_via_normalized_inner_product",
+        "schema_version": 2,
     }
     with temp_config.open("w", encoding="utf-8") as file:
         json.dump(config, file, ensure_ascii=False, indent=2)
 
-    temp_index.replace(INDEX_FILE)
-    temp_metadata.replace(METADATA_FILE)
-    temp_config.replace(CONFIG_FILE)
-
-    # Verify the written index.
-    saved_index = faiss.read_index(str(INDEX_FILE))
+    # Verify the staged artifact set before replacing the active index.
+    saved_index = faiss.read_index(str(temp_index))
     if saved_index.ntotal != len(documents):
         raise RuntimeError(
             f"Index verification failed: expected {len(documents)} records, "
             f"found {saved_index.ntotal}."
         )
 
+    if INDEX_DIR.exists():
+        INDEX_DIR.replace(backup_dir)
+    try:
+        staging_dir.replace(INDEX_DIR)
+    except Exception:
+        if backup_dir.exists() and not INDEX_DIR.exists():
+            backup_dir.replace(INDEX_DIR)
+        raise
+    if backup_dir.exists():
+        shutil.rmtree(backup_dir, ignore_errors=True)
+
     print("\nRAG index built successfully.")
     print(f"Indexed records: {saved_index.ntotal}")
-    print(f"Index file: {INDEX_FILE}")
-    print(f"Metadata file: {METADATA_FILE}")
-    print(f"Configuration file: {CONFIG_FILE}")
+    print(f"Index file: {INDEX_FILE / 'legal.faiss'}")
+    print(f"Metadata file: {INDEX_DIR / 'metadata.json'}")
+    print(f"Configuration file: {INDEX_DIR / 'index_config.json'}")
 
 
 if __name__ == "__main__":
