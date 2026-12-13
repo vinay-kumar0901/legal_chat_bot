@@ -22,7 +22,7 @@ jobs:
           fi
 
           mkdir -p /tmp/legalgpt-update
-          unzip -q LegalGPT_GitHub_Updated.zip".zip -d /tmp/legalgpt-update
+          unzip -q LegalGPT_GitHub_Updated.zip -d /tmp/legalgpt-update
 
           SOURCE="/tmp/legalgpt-update/legal_chat_bot-main"
 
@@ -42,7 +42,7 @@ jobs:
             --exclude='dockerfile' \
             "$SOURCE/" ./
 
-          rm -f LegalGPT_Updated_Repository.zip
+          rm -f LegalGPT_GitHub_Updated.zip .zip
 
       - name: Commit and push changes
         run: |
