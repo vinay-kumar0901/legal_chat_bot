@@ -22,7 +22,7 @@ jobs:
           fi
 
           mkdir -p /tmp/legalgpt-update
-          unzip -q LegalGPT_Updated_Repository.zip -d /tmp/legalgpt-update
+          unzip -q LegalGPT_GitHub_Updated.zip".zip -d /tmp/legalgpt-update
 
           SOURCE="/tmp/legalgpt-update/legal_chat_bot-main"
 
