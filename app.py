@@ -146,12 +146,36 @@ def init_db():
 
 @app.middleware("http")
 async def browser_session(request: Request, call_next):
-    # Enforce same-origin for browser state-changing requests when Origin is supplied.
+    # Protect browser state-changing requests without breaking reverse-proxy URLs
+    # (for example, Google Colab's HTTPS proxy in front of Uvicorn on port 8000).
+    #
+    # Modern browsers send Sec-Fetch-Site. A same-origin value is authoritative
+    # for fetch/XHR requests and avoids comparing the public proxy host with the
+    # internal Uvicorn host. Cross-site requests are rejected.
     if request.method in {"POST", "PUT", "PATCH", "DELETE"}:
         origin = request.headers.get("origin")
-        if origin:
+        fetch_site = request.headers.get("sec-fetch-site", "").lower()
+
+        if fetch_site == "cross-site":
+            return JSONResponse({"detail": "Cross-origin request blocked."}, status_code=403)
+
+        if origin and fetch_site != "same-origin":
             from urllib.parse import urlsplit
-            if urlsplit(origin).netloc != request.url.netloc:
+
+            origin_host = urlsplit(origin).netloc.lower()
+            # A trusted reverse proxy may forward its public host separately.
+            # Compare against forwarded host, Host, and ASGI URL host; do not
+            # enable wildcard CORS or accept arbitrary origins.
+            forwarded_host = request.headers.get("x-forwarded-host", "")
+            candidate_hosts = [
+                value.strip().lower()
+                for value in (forwarded_host.split(",") + [
+                    request.headers.get("host", ""),
+                    request.url.netloc,
+                ])
+                if value.strip()
+            ]
+            if origin_host not in candidate_hosts:
                 return JSONResponse({"detail": "Cross-origin request blocked."}, status_code=403)
     session_id = _valid_session(request.cookies.get(COOKIE_NAME))
     if not session_id:

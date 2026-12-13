@@ -284,3 +284,25 @@ available Ollama model from a missing FAISS index.
 
 The frontend now catches chat-creation failures instead of allowing an unhandled JavaScript
 rejection to leave the typed question sitting in the composer with no explanation.
+
+
+### Google Colab: "Cross-origin request blocked"
+
+The Colab browser URL is an HTTPS reverse-proxy URL, while Uvicorn listens on
+`0.0.0.0:8000` inside the runtime. Do not add wildcard CORS (`allow_origins=["*"]`)
+for this setup. The browser frontend calls relative `/api/...` URLs on the same
+public origin. The middleware uses the browser's `Sec-Fetch-Site: same-origin`
+signal and checks forwarded/host headers for other requests, so it does not
+mistake Colab's public proxy hostname for Uvicorn's internal hostname.
+
+After updating the repository:
+1. Restart the Colab runtime or stop the old Uvicorn process.
+2. Start the server again using the notebook's `--host 0.0.0.0 --port 8000` command.
+3. Reopen the URL returned by `google.colab.kernel.proxyPort(8000)`.
+4. Hard-refresh the page (Ctrl+Shift+R / Cmd+Shift+R).
+5. Check `/healthz` in the browser; it should return JSON. Then create a new chat
+   and submit a short test question.
+
+If the issue remains, inspect the response to `POST /api/chats` in browser
+Developer Tools → Network. A 403 indicates the origin guard still rejected the
+request; a 5xx indicates a backend startup/provider problem instead.

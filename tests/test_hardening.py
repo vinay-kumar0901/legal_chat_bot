@@ -57,3 +57,33 @@ def test_health_reports_missing_rag_index(tmp_path, monkeypatch):
     assert payload["ai_available"] is True
     assert payload["rag_index_available"] is False
     assert "build_index.py" in payload["rag_index_setup_hint"]
+
+
+def test_same_origin_browser_request_works_through_reverse_proxy():
+    # Colab serves the browser on a public HTTPS host while Uvicorn may see an
+    # internal host/port. Sec-Fetch-Site identifies this as a same-origin fetch.
+    with TestClient(legal_app.app) as client:
+        response = client.post(
+            "/api/chats",
+            json={"title": "Colab proxy test"},
+            headers={
+                "Origin": "https://public-colab-proxy.example",
+                "Sec-Fetch-Site": "same-origin",
+            },
+        )
+    assert response.status_code == 200
+    assert response.json()["title"] == "Colab proxy test"
+
+
+def test_cross_site_browser_state_change_is_blocked():
+    with TestClient(legal_app.app) as client:
+        response = client.post(
+            "/api/chats",
+            json={"title": "Cross-site test"},
+            headers={
+                "Origin": "https://attacker.example",
+                "Sec-Fetch-Site": "cross-site",
+            },
+        )
+    assert response.status_code == 403
+    assert response.json()["detail"] == "Cross-origin request blocked."
