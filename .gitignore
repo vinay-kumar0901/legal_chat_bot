@@ -25,3 +25,8 @@ index.backup-*/
 *.json
 !index/index_config.json
 !index/metadata.json
+
+# Generated local evaluation/audit outputs
+evaluation_dataset.jsonl
+rag_evaluation_results.csv
+dataset_quality_audit.csv

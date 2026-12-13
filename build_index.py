@@ -1,142 +1,175 @@
+"""Build a reproducible, chunked FAISS index from dataset_cleaned.csv."""
+from __future__ import annotations
+
 import json
+import os
+import re
 import shutil
 import uuid
+import unicodedata
 from pathlib import Path
 
-import faiss
-import numpy as np
 import pandas as pd
-from sentence_transformers import SentenceTransformer
 
 BASE_DIR = Path(__file__).resolve().parent
 DATA_FILE = BASE_DIR / "dataset_cleaned.csv"
 INDEX_DIR = BASE_DIR / "index"
-INDEX_FILE = INDEX_DIR / "legal.faiss"
-METADATA_FILE = INDEX_DIR / "metadata.json"
-CONFIG_FILE = INDEX_DIR / "index_config.json"
-
-MODEL_NAME = "sentence-transformers/all-MiniLM-L6-v2"
+MODEL_NAME = os.getenv("EMBEDDING_MODEL", "sentence-transformers/all-MiniLM-L6-v2")
+# Pinned upstream revision; override only after validating a deliberate model upgrade.
+MODEL_REVISION = os.getenv(
+    "EMBEDDING_MODEL_REVISION",
+    "0b6dc4ef7c29dba0d2e99a5db0c855c3102310d8",
+)
+BATCH_SIZE = max(1, int(os.getenv("EMBEDDING_BATCH_SIZE", "32")))
+CHUNK_CHARS = max(300, int(os.getenv("RAG_CHUNK_CHARS", "1200")))
+CHUNK_OVERLAP = max(0, min(int(os.getenv("RAG_CHUNK_OVERLAP", "150")), CHUNK_CHARS // 2))
 REQUIRED_COLUMNS = ["Jurisdictional Reference", "Type", "Description"]
+OPTIONAL_METADATA_COLUMNS = [
+    "Act", "Jurisdiction", "Source", "Source URL", "Effective Date",
+    "Last Verified", "Status", "Year",
+]
 
 
-def main():
-    INDEX_DIR.parent.mkdir(parents=True, exist_ok=True)
+def normalize_text(value) -> str:
+    if pd.isna(value):
+        return ""
+    value = unicodedata.normalize("NFKC", str(value))
+    return re.sub(r"\s+", " ", value).strip()
 
-    if not DATA_FILE.exists():
-        raise FileNotFoundError(
-            f"Cleaned dataset not found: {DATA_FILE}\n"
-            "Run Cleaned_data.py first, or run chatbot.py to execute the full pipeline."
-        )
 
-    df = pd.read_csv(DATA_FILE, low_memory=False)
-    df.columns = [str(column).strip() for column in df.columns]
+def split_description(text: str) -> list[str]:
+    """Split long descriptions into overlapping character windows without dropping text."""
+    text = normalize_text(text)
+    if len(text) <= CHUNK_CHARS:
+        return [text] if text else []
+    chunks, start = [], 0
+    while start < len(text):
+        end = min(len(text), start + CHUNK_CHARS)
+        if end < len(text):
+            # Prefer a sentence/word boundary in the latter half of the window.
+            boundary = max(text.rfind(". ", start + CHUNK_CHARS // 2, end),
+                           text.rfind("; ", start + CHUNK_CHARS // 2, end),
+                           text.rfind(" ", start + CHUNK_CHARS // 2, end))
+            if boundary > start:
+                end = boundary + 1
+        chunks.append(text[start:end].strip())
+        if end >= len(text):
+            break
+        start = max(start + 1, end - CHUNK_OVERLAP)
+    return [chunk for chunk in chunks if chunk]
 
-    missing_columns = [column for column in REQUIRED_COLUMNS if column not in df.columns]
-    if missing_columns:
-        raise ValueError(
-            f"Required columns missing: {missing_columns}\n"
-            f"Available columns: {df.columns.tolist()}"
-        )
 
-    # Convert required fields to strings and trim whitespace.
-    for column in REQUIRED_COLUMNS:
-        df[column] = df[column].fillna("").astype(str).str.strip()
-
-    # A usable record needs a reference and a description.
-    df = df[
-        df["Jurisdictional Reference"].ne("")
-        & df["Description"].ne("")
-    ].copy()
-
-    # Remove duplicate legal records based on the fields used for retrieval.
-    df = df.drop_duplicates(subset=REQUIRED_COLUMNS).reset_index(drop=True)
-
-    if df.empty:
-        raise ValueError("No usable legal records remain after cleaning.")
-
+def build_documents(df: pd.DataFrame) -> list[dict]:
     documents = []
     for row_number, row in df.iterrows():
         reference = row["Jurisdictional Reference"]
         category = row["Type"]
         description = row["Description"]
-        searchable_text = (
-            f"Legal reference: {reference}\n"
-            f"Category: {category}\n"
-            f"Description: {description}"
-        )
-        documents.append({
-            "id": int(row_number),
-            "reference": reference,
-            "category": category,
-            "description": description,
-            "text": searchable_text,
-        })
+        chunks = split_description(description)
+        for chunk_number, chunk in enumerate(chunks, start=1):
+            searchable_text = (
+                f"Legal reference: {reference}\n"
+                f"Category: {category}\n"
+                f"Description: {chunk}"
+            )
+            record = {
+                "id": len(documents),
+                "source_row": int(row_number),
+                "chunk_number": chunk_number,
+                "chunk_count": len(chunks),
+                "reference": reference,
+                "category": category,
+                "description": chunk,
+                "text": searchable_text,
+            }
+            for column in OPTIONAL_METADATA_COLUMNS:
+                if column in df.columns and normalize_text(row[column]):
+                    record[column.lower().replace(" ", "_")] = normalize_text(row[column])
+            documents.append(record)
+    return documents
 
-    texts = [document["text"] for document in documents]
 
-    print(f"Loading embedding model: {MODEL_NAME}")
-    model = SentenceTransformer(MODEL_NAME)
+def main():
+    import faiss
+    import numpy as np
+    from sentence_transformers import SentenceTransformer
 
+    if not DATA_FILE.exists():
+        raise FileNotFoundError(f"Cleaned dataset not found: {DATA_FILE}. Run Cleaned_data.py first.")
+    df = pd.read_csv(DATA_FILE, low_memory=False)
+    df.columns = [normalize_text(column) for column in df.columns]
+    missing = [column for column in REQUIRED_COLUMNS if column not in df.columns]
+    if missing:
+        raise ValueError(f"Required columns missing: {missing}. Available: {df.columns.tolist()}")
+
+    for column in REQUIRED_COLUMNS:
+        df[column] = df[column].map(normalize_text)
+    df = df[df["Jurisdictional Reference"].ne("") & df["Description"].ne("")].copy()
+    # Preserve different legal references even when their descriptions are identical.
+    df = df.drop_duplicates(subset=REQUIRED_COLUMNS).reset_index(drop=True)
+    if df.empty:
+        raise ValueError("No usable legal records remain after cleaning.")
+
+    documents = build_documents(df)
+    texts = [item["text"] for item in documents]
+    print(f"Loading pinned embedding model: {MODEL_NAME}@{MODEL_REVISION}")
+    model = SentenceTransformer(MODEL_NAME, revision=MODEL_REVISION)
     embeddings = model.encode(
-        texts,
-        batch_size=32,
-        show_progress_bar=True,
-        normalize_embeddings=True,
-        convert_to_numpy=True,
+        texts, batch_size=BATCH_SIZE, show_progress_bar=True,
+        normalize_embeddings=True, convert_to_numpy=True,
     )
     embeddings = np.asarray(embeddings, dtype=np.float32)
-
-    # Inner product on normalized embeddings equals cosine similarity.
     index = faiss.IndexFlatIP(embeddings.shape[1])
     index.add(embeddings)
 
-    # Build a complete staged directory so index and metadata stay in sync.
-    staging_dir = INDEX_DIR.parent / f"index.staging-{uuid.uuid4().hex}"
-    backup_dir = INDEX_DIR.parent / f"index.backup-{uuid.uuid4().hex}"
-    staging_dir.mkdir(parents=True, exist_ok=False)
-    temp_index = staging_dir / "legal.faiss"
-    temp_metadata = staging_dir / "metadata.json"
-    temp_config = staging_dir / "index_config.json"
-
-    faiss.write_index(index, str(temp_index))
-    with temp_metadata.open("w", encoding="utf-8") as file:
-        json.dump(documents, file, ensure_ascii=False, indent=2)
-
-    config = {
-        "embedding_model": MODEL_NAME,
-        "record_count": len(documents),
-        "embedding_dimension": int(embeddings.shape[1]),
-        "source_file": DATA_FILE.name,
-        "similarity_metric": "cosine_via_normalized_inner_product",
-        "schema_version": 2,
-    }
-    with temp_config.open("w", encoding="utf-8") as file:
-        json.dump(config, file, ensure_ascii=False, indent=2)
-
-    # Verify the staged artifact set before replacing the active index.
-    saved_index = faiss.read_index(str(temp_index))
-    if saved_index.ntotal != len(documents):
-        raise RuntimeError(
-            f"Index verification failed: expected {len(documents)} records, "
-            f"found {saved_index.ntotal}."
-        )
-
-    if INDEX_DIR.exists():
-        INDEX_DIR.replace(backup_dir)
+    staging = INDEX_DIR.parent / f"index.staging-{uuid.uuid4().hex}"
+    backup = INDEX_DIR.parent / f"index.backup-{uuid.uuid4().hex}"
+    staging.mkdir(parents=True, exist_ok=False)
     try:
-        staging_dir.replace(INDEX_DIR)
-    except Exception:
-        if backup_dir.exists() and not INDEX_DIR.exists():
-            backup_dir.replace(INDEX_DIR)
-        raise
-    if backup_dir.exists():
-        shutil.rmtree(backup_dir, ignore_errors=True)
+        faiss.write_index(index, str(staging / "legal.faiss"))
+        with (staging / "metadata.json").open("w", encoding="utf-8") as handle:
+            json.dump(documents, handle, ensure_ascii=False, indent=2)
+        config = {
+            "embedding_model": MODEL_NAME,
+            "embedding_model_revision": MODEL_REVISION,
+            "record_count": len(documents),
+            "source_record_count": len(df),
+            "embedding_dimension": int(embeddings.shape[1]),
+            "source_file": DATA_FILE.name,
+            "similarity_metric": "cosine_via_normalized_inner_product",
+            "chunk_chars": CHUNK_CHARS,
+            "chunk_overlap": CHUNK_OVERLAP,
+            "batch_size": BATCH_SIZE,
+            "schema_version": 3,
+        }
+        with (staging / "index_config.json").open("w", encoding="utf-8") as handle:
+            json.dump(config, handle, ensure_ascii=False, indent=2)
+        # Verify all three artifacts before touching the active index.
+        saved = faiss.read_index(str(staging / "legal.faiss"))
+        with (staging / "metadata.json").open(encoding="utf-8") as handle:
+            saved_metadata = json.load(handle)
+        with (staging / "index_config.json").open(encoding="utf-8") as handle:
+            saved_config = json.load(handle)
+        if saved.ntotal != len(saved_metadata) or saved.ntotal != saved_config["record_count"]:
+            raise RuntimeError("Staged index/metadata/config verification failed.")
 
-    print("\nRAG index built successfully.")
-    print(f"Indexed records: {saved_index.ntotal}")
-    print(f"Index file: {INDEX_FILE / 'legal.faiss'}")
-    print(f"Metadata file: {INDEX_DIR / 'metadata.json'}")
-    print(f"Configuration file: {INDEX_DIR / 'index_config.json'}")
+        if INDEX_DIR.exists():
+            INDEX_DIR.replace(backup)
+        try:
+            staging.replace(INDEX_DIR)
+        except Exception:
+            if backup.exists() and not INDEX_DIR.exists():
+                backup.replace(INDEX_DIR)
+            raise
+        if backup.exists():
+            shutil.rmtree(backup)
+        print(f"Index built: {saved.ntotal} chunks from {len(df)} source records.")
+    finally:
+        if staging.exists():
+            shutil.rmtree(staging, ignore_errors=True)
+        # A backup is retained if replacement failed and active index is absent.
+        if backup.exists() and INDEX_DIR.exists():
+            shutil.rmtree(backup, ignore_errors=True)
 
 
 if __name__ == "__main__":

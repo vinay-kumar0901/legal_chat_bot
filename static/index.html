@@ -12,7 +12,7 @@
 <body><div class="layout"><aside class="sidebar"><button id="newChat" class="btn new">＋ <span class="hide">New chat</span></button><div class="hide" style="font-size:11px;color:#aaa">CHAT HISTORY</div><div id="chatList" class="chats"></div><div class="note">Chats are stored in this runtime's local SQLite database and separated by a browser cookie. Avoid confidential files on shared/public deployments.</div></aside>
 <main class="main"><header class="top"><b>⚖ LegalGPT</b><span id="status" class="status">Ready</span></header>
 <section id="messages" class="messages"><div class="welcome"><div style="font-size:42px">⚖️</div><h1>How can I help you today?</h1><p style="color:#aaa">Ask about legal records or attach a document or image.</p></div></section>
-<div class="composer-wrap"><div id="filePreview" class="file-preview"></div><div class="attach-help">＋ Attach images, PDF or Word files · Up to 5 files · 15 MB each</div>
+<div class="composer-wrap"><div id="filePreview" class="file-preview"></div><div class="attach-help">＋ Attach images, PDF or Word files · Up to 5 files · 15 MB each · 30 MB total</div>
 <div class="composer"><input id="fileInput" type="file" accept="image/png,image/jpeg,image/webp,.pdf,.doc,.docx" multiple hidden><button id="attach" class="attach-btn" title="Attach files" aria-label="Attach files">＋</button><textarea id="question" rows="1" placeholder="Message LegalGPT..."></textarea><button id="stop" class="stop" hidden>■ Stop</button><button id="send" class="send">➤</button></div><div class="foot">Legal information only, not legal advice. Verify current law with a qualified lawyer.</div></div>
 </main></div>
 <script>
@@ -31,8 +31,8 @@ async function openChat(id){activeChat=id;let items=await api('/api/chats/'+id+'
 function addLiveMessage(role,text=''){let row=document.createElement('article');row.className='msg';let label=document.createElement('div');label.className='role';label.textContent=role==='user'?'You':'⚖️';let body=document.createElement('div');body.className='body';body.textContent=text;row.append(label,body);$('messages').append(row);$('messages').scrollTop=$('messages').scrollHeight;return body}
 function showSources(body,sources){if(!sources?.length)return;let wrap=document.createElement('div');wrap.className='sources';wrap.textContent='Retrieved legal records';for(let source of sources){let card=document.createElement('div');card.className='source';card.textContent=(source.reference||'Reference not specified')+'\n'+(source.category||'')+'\n'+(source.description||'');wrap.append(card)}body.append(wrap)}
 async function send(){
- let q=$('question').value.trim();if((!q&&!selectedFiles.length)||busy)return;
- if(selectedFiles.length>5){alert('Attach up to 5 files per message.');return}
+ let q=$('question').value.trim();if(q.length>4000){alert('Your question must be 4,000 characters or fewer.');return}if((!q&&!selectedFiles.length)||busy)return;
+ if(selectedFiles.length>5){alert('Attach up to 5 files per message.');return}if(selectedFiles.reduce((n,f)=>n+f.size,0)>30*1024*1024){alert('Combined attachments must be 30 MB or less.');return}
  if(!activeChat)await newChat();
  busy=true;$('send').disabled=true;$('attach').disabled=true;$('stop').hidden=false;
  $('status').textContent='Preparing…';
@@ -62,6 +62,6 @@ async function send(){
  finally{busy=false;streamController=null;$('send').disabled=false;$('attach').disabled=false;$('stop').hidden=true;if($('status').textContent==='Thinking…')$('status').textContent='Ready'}
 }
 function stopGeneration(){if(streamController)streamController.abort()}
-$('attach').onclick=()=>$('fileInput').click();$('fileInput').addEventListener('change',e=>{let incoming=Array.from(e.target.files||[]);for(let f of incoming){if(selectedFiles.length>=5){alert('You can attach up to 5 files per message.');break}if(f.size>15*1024*1024){alert(f.name+' is larger than 15 MB and was skipped.');continue}if(!selectedFiles.some(x=>x.name===f.name&&x.size===f.size))selectedFiles.push(f)}e.target.value='';renderPreview()});
+$('attach').onclick=()=>$('fileInput').click();$('fileInput').addEventListener('change',e=>{let incoming=Array.from(e.target.files||[]);for(let f of incoming){if(selectedFiles.length>=5){alert('You can attach up to 5 files per message.');break}if(f.size>15*1024*1024){alert(f.name+' is larger than 15 MB and was skipped.');continue}if(selectedFiles.reduce((n,x)=>n+x.size,0)+f.size>30*1024*1024){alert('Combined attachments cannot exceed 30 MB.');continue}if(!selectedFiles.some(x=>x.name===f.name&&x.size===f.size))selectedFiles.push(f)}e.target.value='';renderPreview()});
 $('newChat').onclick=newChat;$('send').onclick=send;$('stop').onclick=stopGeneration;$('question').addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();send()}});api('/healthz').then(health=>{if(health.status!=='ok')$('status').textContent='Ollama unavailable';return loadChats()}).catch(e=>{$('status').textContent=e.message});
 </script></body></html>

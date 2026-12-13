@@ -1,68 +1,105 @@
-"""LegalGPT FastAPI application with SSE streaming and bounded concurrency."""
+"""LegalGPT FastAPI service: secure browser sessions, bounded work and SSE streaming."""
 from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
+import hmac
 import json
 import mimetypes
 import os
+import secrets
 import sqlite3
-from concurrent.futures import ProcessPoolExecutor
 import subprocess
 import tempfile
 import uuid
+from concurrent.futures import ProcessPoolExecutor
 from contextlib import asynccontextmanager, contextmanager
 from io import BytesIO
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, UploadFile, File, Form, Request
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, StreamingResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
+from dotenv import load_dotenv
 
 BASE = Path(__file__).resolve().parent
+load_dotenv(BASE / ".env")
 DB_PATH = Path(os.getenv("LEGALGPT_DB_PATH", str(BASE / "legalgpt.sqlite3")))
 UPLOAD_DIR = BASE / "uploads"
-UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 MAX_FILE_BYTES = int(os.getenv("MAX_FILE_BYTES", str(15 * 1024 * 1024)))
+MAX_TOTAL_UPLOAD_BYTES = int(os.getenv("MAX_TOTAL_UPLOAD_BYTES", str(30 * 1024 * 1024)))
 MAX_FILES = int(os.getenv("MAX_FILES", "5"))
-MAX_TOTAL_TEXT = int(os.getenv("MAX_ATTACHMENT_TEXT", "60000"))
+MAX_TOTAL_TEXT = int(os.getenv("MAX_ATTACHMENT_TEXT", "30000"))
+MAX_QUESTION_CHARS = int(os.getenv("MAX_QUESTION_CHARS", "4000"))
 MAX_CONCURRENT_GENERATIONS = max(1, int(os.getenv("MAX_CONCURRENT_GENERATIONS", "2")))
 OCR_PROCESS_WORKERS = max(0, int(os.getenv("OCR_PROCESS_WORKERS", "1")))
-_ocr_pool = ProcessPoolExecutor(max_workers=OCR_PROCESS_WORKERS) if OCR_PROCESS_WORKERS else None
 COOKIE_NAME = "legalgpt_sid"
 COOKIE_SECURE = os.getenv("COOKIE_SECURE", "false").lower() == "true"
-ALLOWED = {".png": "image", ".jpg": "image", ".jpeg": "image", ".webp": "image", ".pdf": "pdf", ".docx": "docx", ".doc": "doc"}
+SESSION_SECRET = os.getenv("LEGALGPT_SESSION_SECRET", "").encode("utf-8") or secrets.token_bytes(32)
+ALLOWED = {".png": "image", ".jpg": "image", ".jpeg": "image", ".webp": "image",
+           ".pdf": "pdf", ".docx": "docx", ".doc": "doc"}
 
+UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 _runtime = None
-_runtime_error = None
-_generation_semaphore = asyncio.Semaphore(MAX_CONCURRENT_GENERATIONS)
+_chatbot_module = None
+_search_function = None
+_ocr_pool: ProcessPoolExecutor | None = None
+_generation_semaphore: asyncio.Semaphore | None = None
 _chat_locks: dict[str, asyncio.Lock] = {}
 _chat_locks_guard = asyncio.Lock()
 
 
+def _sign_session(session_id: str) -> str:
+    signature = hmac.new(SESSION_SECRET, session_id.encode("ascii"), hashlib.sha256).hexdigest()
+    return f"{session_id}.{signature}"
+
+
+def _valid_session(cookie: str | None) -> str | None:
+    if not cookie or "." not in cookie:
+        return None
+    session_id, signature = cookie.split(".", 1)
+    if len(session_id) != 64 or any(ch not in "0123456789abcdef" for ch in session_id):
+        return None
+    expected = hmac.new(SESSION_SECRET, session_id.encode("ascii"), hashlib.sha256).hexdigest()
+    return session_id if hmac.compare_digest(signature, expected) else None
+
+
 @asynccontextmanager
 async def lifespan(application):
-    global _runtime, _runtime_error, _generation_semaphore
+    global _runtime, _chatbot_module, _ocr_pool, _generation_semaphore
     init_db()
     _generation_semaphore = asyncio.Semaphore(MAX_CONCURRENT_GENERATIONS)
+    if OCR_PROCESS_WORKERS:
+        _ocr_pool = ProcessPoolExecutor(max_workers=OCR_PROCESS_WORKERS)
     try:
-        from chatbot import check_ollama, create_llm, create_vision_llm
-        check_ollama()
-        _runtime = (create_llm(), create_vision_llm())
-        _runtime_error = None
-    except Exception as exc:
-        _runtime_error = f"{type(exc).__name__}: {exc}"
+        import importlib
+        _chatbot_module = await asyncio.to_thread(importlib.import_module, "chatbot")
+        if _chatbot_module.LLM_PROVIDER == "ollama":
+            await asyncio.to_thread(_chatbot_module.check_ollama)
+        _runtime = await asyncio.to_thread(
+            lambda: (_chatbot_module.create_llm(), _chatbot_module.create_vision_llm())
+        )
+    except Exception:
+        # Keep health responses generic; never expose internal URLs, secrets or exception text.
+        _runtime = None
     yield
+    if _ocr_pool is not None:
+        pool, _ocr_pool = _ocr_pool, None
+        await asyncio.to_thread(pool.shutdown, wait=True, cancel_futures=True)
+    _runtime = None
+    _chatbot_module = None
 
 
-app = FastAPI(title="LegalGPT", version="6.0", lifespan=lifespan)
+app = FastAPI(title="LegalGPT", version="7.0", lifespan=lifespan)
 app.mount("/static", StaticFiles(directory=str(BASE / "static")), name="static")
 
 
 @contextmanager
 def connect():
+    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(DB_PATH, timeout=30)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys=ON")
@@ -92,7 +129,10 @@ def init_db():
           id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id TEXT NOT NULL,
           role TEXT NOT NULL CHECK(role IN ('user','assistant')),
           content TEXT NOT NULL, sources TEXT NOT NULL DEFAULT '[]',
-          attachments TEXT NOT NULL DEFAULT '[]', created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+          attachments TEXT NOT NULL DEFAULT '[]',
+          status TEXT NOT NULL DEFAULT 'completed'
+            CHECK(status IN ('processing','completed','failed','interrupted')),
+          created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
           FOREIGN KEY(chat_id) REFERENCES chats(id) ON DELETE CASCADE
         );
         CREATE INDEX IF NOT EXISTS idx_messages_chat ON messages(chat_id, id);
@@ -100,25 +140,35 @@ def init_db():
         cols = {row["name"] for row in db.execute("PRAGMA table_info(messages)")}
         if "attachments" not in cols:
             db.execute("ALTER TABLE messages ADD COLUMN attachments TEXT NOT NULL DEFAULT '[]'")
+        if "status" not in cols:
+            db.execute("ALTER TABLE messages ADD COLUMN status TEXT NOT NULL DEFAULT 'completed'")
 
 
 @app.middleware("http")
 async def browser_session(request: Request, call_next):
-    sid = request.cookies.get(COOKIE_NAME)
-    if not sid or len(sid) != 64 or any(ch not in "0123456789abcdef" for ch in sid):
-        sid = uuid.uuid4().hex + uuid.uuid4().hex
-    request.state.session_id = sid
+    # Enforce same-origin for browser state-changing requests when Origin is supplied.
+    if request.method in {"POST", "PUT", "PATCH", "DELETE"}:
+        origin = request.headers.get("origin")
+        if origin:
+            from urllib.parse import urlsplit
+            if urlsplit(origin).netloc != request.url.netloc:
+                return JSONResponse({"detail": "Cross-origin request blocked."}, status_code=403)
+    session_id = _valid_session(request.cookies.get(COOKIE_NAME))
+    if not session_id:
+        session_id = secrets.token_hex(32)
+    request.state.session_id = session_id
     response = await call_next(request)
-    response.set_cookie(COOKIE_NAME, sid, httponly=True, secure=COOKIE_SECURE,
-                        samesite="lax", max_age=60 * 60 * 24 * 30, path="/")
+    response.set_cookie(COOKIE_NAME, _sign_session(session_id), httponly=True,
+                        secure=COOKIE_SECURE, samesite="lax", max_age=60 * 60 * 24 * 30, path="/")
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["Referrer-Policy"] = "same-origin"
+    response.headers["Cache-Control"] = "no-store"
     return response
 
 
 def get_runtime():
     if _runtime is None:
-        raise HTTPException(503, "Ollama is unavailable. Start Ollama, pull the configured model, and restart LegalGPT.")
+        raise HTTPException(503, "AI service is unavailable. Check the configured model provider and restart LegalGPT.")
     return _runtime
 
 
@@ -148,12 +198,10 @@ def extract_image_ocr(data: bytes) -> str:
 
 
 def _ocr_worker(data: bytes) -> str:
-    """Top-level function so it can be executed safely in a spawned worker process."""
     return extract_image_ocr(data)
 
 
 def _extract_attachment(filename: str, ext: str, data: bytes):
-    """Synchronous extraction runs in Starlette's worker thread pool, not the event loop."""
     kind, extracted, image_url = ALLOWED[ext], "", None
     if kind == "pdf":
         extracted = extract_pdf(data)
@@ -167,44 +215,62 @@ def _extract_attachment(filename: str, ext: str, data: bytes):
             result = subprocess.run(["antiword", str(temp_path)], capture_output=True, text=True,
                                     timeout=20, check=False)
             if result.returncode:
-                raise ValueError("antiword could not read this document")
+                raise ValueError("Unable to extract legacy Word document.")
             extracted = result.stdout
         finally:
             temp_path.unlink(missing_ok=True)
     else:
         mime = mimetypes.guess_type(filename)[0] or "image/jpeg"
         image_url = f"data:{mime};base64,{base64.b64encode(data).decode('ascii')}"
-        extracted = ""  # OCR is dispatched separately to the process pool when enabled.
     return {"name": filename, "type": kind, "size": len(data),
-            "text": extracted[:MAX_TOTAL_TEXT], "image_url": image_url}
+            "text": extracted[:MAX_TOTAL_TEXT], "image_url": image_url, "_bytes": data}
 
 
-async def process_upload(upload: UploadFile):
+async def _read_upload(upload: UploadFile):
     filename = Path(upload.filename or "attachment").name
     ext = Path(filename).suffix.lower()
     if ext not in ALLOWED:
         await upload.close()
-        raise HTTPException(400, f"Unsupported file type: {filename}. Use PNG/JPG/WEBP, PDF, DOCX or DOC.")
+        raise HTTPException(400, f"Unsupported file type: {filename}.")
     data = await upload.read(MAX_FILE_BYTES + 1)
     await upload.close()
     if not data:
         raise HTTPException(400, f"{filename} is empty.")
     if len(data) > MAX_FILE_BYTES:
-        raise HTTPException(413, f"{filename} exceeds the {MAX_FILE_BYTES // (1024 * 1024)} MB per-file limit.")
+        raise HTTPException(413, f"{filename} exceeds the per-file upload limit.")
+    return filename, ext, data
+
+
+async def _process_payload(payload):
+    filename, ext, data = payload
     try:
         result = await run_in_threadpool(_extract_attachment, filename, ext, data)
         if ext in {".png", ".jpg", ".jpeg", ".webp"}:
             if _ocr_pool is not None:
-                result["text"] = (await asyncio.get_running_loop().run_in_executor(_ocr_pool, _ocr_worker, data))[:MAX_TOTAL_TEXT]
+                text = await asyncio.get_running_loop().run_in_executor(_ocr_pool, _ocr_worker, data)
             else:
-                result["text"] = (await run_in_threadpool(extract_image_ocr, data))[:MAX_TOTAL_TEXT]
+                text = await run_in_threadpool(extract_image_ocr, data)
+            result["text"] = text[:MAX_TOTAL_TEXT]
+        result.pop("_bytes", None)
         return result
     except FileNotFoundError as exc:
-        raise HTTPException(400, "Legacy .doc support requires antiword; alternatively upload a .docx file.") from exc
+        raise HTTPException(400, "Legacy .doc support requires antiword; alternatively upload .docx.") from exc
     except HTTPException:
         raise
     except Exception as exc:
         raise HTTPException(400, f"Could not read {filename}. Check that the file is valid and not password protected.") from exc
+
+
+async def process_uploads(files: list[UploadFile]):
+    if len(files) > MAX_FILES:
+        for upload in files:
+            await upload.close()
+        raise HTTPException(400, f"Attach up to {MAX_FILES} files per message.")
+    payloads = await asyncio.gather(*(_read_upload(upload) for upload in files)) if files else []
+    total_bytes = sum(len(item[2]) for item in payloads)
+    if total_bytes > MAX_TOTAL_UPLOAD_BYTES:
+        raise HTTPException(413, "Combined attachments exceed the total upload limit.")
+    return await asyncio.gather(*(_process_payload(item) for item in payloads)) if payloads else []
 
 
 async def get_chat_lock(chat_id: str) -> asyncio.Lock:
@@ -212,8 +278,18 @@ async def get_chat_lock(chat_id: str) -> asyncio.Lock:
         return _chat_locks.setdefault(chat_id, asyncio.Lock())
 
 
+async def get_search_function():
+    global _search_function
+    if _search_function is None:
+        import importlib
+        module = await asyncio.to_thread(importlib.import_module, "search_rag")
+        _search_function = module.search_legal_documents
+    return _search_function
+
+
 def safe_sources(sources):
-    return [{key: source.get(key) for key in ("reference", "category", "description", "similarity")} for source in sources]
+    keys = ("reference", "category", "description", "similarity", "retrieval_score", "retrieval_methods")
+    return [{key: source.get(key) for key in keys if key in source} for source in sources]
 
 
 def sse(event: str, payload: dict) -> str:
@@ -243,9 +319,10 @@ def home():
 
 @app.get("/healthz")
 def health():
-    return {"status": "ok" if _runtime is not None else "degraded", "service": "LegalGPT",
-            "storage": "SQLite", "ollama_available": _runtime is not None,
-            "max_concurrent_generations": MAX_CONCURRENT_GENERATIONS, "detail": _runtime_error}
+    return {"status": "ok" if _runtime is not None else "degraded",
+            "service": "LegalGPT", "storage": "SQLite",
+            "ai_available": _runtime is not None,
+            "max_concurrent_generations": MAX_CONCURRENT_GENERATIONS}
 
 
 @app.get("/api/chats")
@@ -285,58 +362,62 @@ def delete_chat(chat_id: str, request: Request):
 def get_messages(chat_id: str, request: Request):
     get_chat(chat_id, request.state.session_id)
     with connect() as db:
-        rows = db.execute("SELECT role,content,sources,attachments FROM messages WHERE chat_id=? ORDER BY id", (chat_id,)).fetchall()
+        rows = db.execute("SELECT role,content,sources,attachments,status FROM messages WHERE chat_id=? ORDER BY id",
+                          (chat_id,)).fetchall()
     return [{"role": row["role"], "content": row["content"], "sources": json.loads(row["sources"]),
-             "attachments": json.loads(row["attachments"] or "[]")} for row in rows]
+             "attachments": json.loads(row["attachments"] or "[]"), "status": row["status"]} for row in rows]
 
 
 @app.post("/api/chats/{chat_id}/ask")
-async def ask(chat_id: str, request: Request, question: str = Form(""), files: list[UploadFile] = File(default=[])):
-    """Stream token events over SSE. Existing URL is retained for frontend compatibility."""
+async def ask(chat_id: str, request: Request, question: str = Form(""),
+              files: list[UploadFile] = File(default=[])):
     get_chat(chat_id, request.state.session_id)
     question = question.strip()
-    if len(files) > MAX_FILES:
+    if len(question) > MAX_QUESTION_CHARS:
         for upload in files:
             await upload.close()
-        raise HTTPException(400, f"Attach up to {MAX_FILES} files per message.")
+        raise HTTPException(413, f"Question exceeds the {MAX_QUESTION_CHARS}-character limit.")
     if not question and not files:
         raise HTTPException(400, "Enter a question or attach a file.")
-    try:
-        # Independent file extraction is concurrent; each blocking extractor runs in a worker thread.
-        processed = await asyncio.gather(*(process_upload(upload) for upload in files)) if files else []
-    except Exception:
-        for upload in files:
-            await upload.close()
-        raise
+    processed = await process_uploads(files)
     attachment_parts = []
     for item in processed:
         label = "Image" if item["type"] == "image" else "Document"
         attachment_parts.append(f"{label}: {item['name']}\n{item['text'] or '[No extractable text found]'}")
     combined_attachment_text = "\n\n".join(attachment_parts)[:MAX_TOTAL_TEXT]
     user_content = question or "Please analyse the attached file(s)."
-    if attachment_parts:
-        user_content += "\n\n[ATTACHED FILE CONTENT]\n" + combined_attachment_text
     metadata = [{"name": x["name"], "type": x["type"], "size": x["size"]} for x in processed]
     image_urls = [x["image_url"] for x in processed if x["image_url"]]
     llm, vision_llm = get_runtime()
-    from chatbot import astream_legal_chatbot
-    from search_rag import search_legal_documents
+    if _chatbot_module is None:
+        raise HTTPException(503, "AI service is unavailable. Restart LegalGPT after checking its configuration.")
+    astream_legal_chatbot = _chatbot_module.astream_legal_chatbot
+    validate_answer_citations = _chatbot_module.validate_answer_citations
+    search_legal_documents = await get_search_function()
     chat_lock = await get_chat_lock(chat_id)
 
     async def generate():
-        async with chat_lock:  # serialize turns within one chat, not across different users/chats
-            async with _generation_semaphore:
+        user_message_id = None
+        async with chat_lock:
+            semaphore = _generation_semaphore
+            if semaphore is None:
+                yield sse("error", {"message": "AI service is still starting. Retry shortly."})
+                return
+            async with semaphore:
                 answer_parts, sources = [], []
                 try:
                     with connect() as db:
-                        rows = db.execute("SELECT role,content FROM messages WHERE chat_id=? ORDER BY id DESC LIMIT 12", (chat_id,)).fetchall()
+                        rows = db.execute(
+                            "SELECT role,content FROM messages WHERE chat_id=? AND status='completed' "
+                            "ORDER BY id DESC LIMIT 12", (chat_id,)
+                        ).fetchall()
                         history = [dict(row) for row in reversed(rows)]
-                        db.execute("INSERT INTO messages(chat_id,role,content,attachments) VALUES(?,?,?,?)",
-                                   (chat_id, "user", user_content, json.dumps(metadata, ensure_ascii=False)))
+                        cursor = db.execute(
+                            "INSERT INTO messages(chat_id,role,content,attachments,status) VALUES(?,?,?,?,?)",
+                            (chat_id, "user", user_content, json.dumps(metadata, ensure_ascii=False), "processing")
+                        )
+                        user_message_id = cursor.lastrowid
                     yield sse("meta", {"attachments": metadata})
-                    # Retrieval uses CPU/IO-bound synchronous FAISS code; keep it off the event loop.
-                    # astream_legal_chatbot executes retrieval before its first yielded token, so run its
-                    # retrieval setup in the generator's async task and let LangChain stream asynchronously.
                     async for chunk, found_sources in astream_legal_chatbot(
                         question or "Please analyse the attached file(s).", history,
                         search_legal_documents, llm, attachment_text=combined_attachment_text,
@@ -347,10 +428,20 @@ async def ask(chat_id: str, request: Request, question: str = Form(""), files: l
                         if chunk:
                             answer_parts.append(chunk)
                             yield sse("token", {"text": chunk})
-                    answer = "".join(answer_parts)
+                    answer = "".join(answer_parts).strip()
+                    invalid_sections = validate_answer_citations(answer, sources)
+                    if invalid_sections:
+                        warning = ("\n\nCitation verification warning: section(s) " +
+                                   ", ".join(invalid_sections) +
+                                   " were not present in the retrieved references. Verify them against official sources.")
+                        answer += warning
+                        yield sse("token", {"text": warning})
                     with connect() as db:
-                        db.execute("INSERT INTO messages(chat_id,role,content,sources) VALUES(?,?,?,?)",
-                                   (chat_id, "assistant", answer, json.dumps(sources, ensure_ascii=False)))
+                        db.execute("UPDATE messages SET status='completed' WHERE id=?", (user_message_id,))
+                        db.execute(
+                            "INSERT INTO messages(chat_id,role,content,sources,status) VALUES(?,?,?,?,?)",
+                            (chat_id, "assistant", answer, json.dumps(sources, ensure_ascii=False), "completed")
+                        )
                         count = db.execute("SELECT COUNT(*) FROM messages WHERE chat_id=?", (chat_id,)).fetchone()[0]
                         if count <= 2:
                             title = (question or (metadata[0]["name"] if metadata else "New chat"))[:55]
@@ -360,11 +451,26 @@ async def ask(chat_id: str, request: Request, question: str = Form(""), files: l
                     yield sse("sources", {"sources": sources})
                     yield sse("done", {"status": "completed"})
                 except asyncio.CancelledError:
-                    # Client disconnected/stopped: do not save an incomplete assistant answer as complete.
+                    if user_message_id is not None:
+                        with connect() as db:
+                            db.execute("UPDATE messages SET status='interrupted' WHERE id=?", (user_message_id,))
                     raise
-                except Exception as exc:
-                    yield sse("error", {"message": f"AI request failed ({type(exc).__name__}). Check Ollama and the RAG index."})
+                except Exception:
+                    if user_message_id is not None:
+                        with connect() as db:
+                            db.execute("UPDATE messages SET status='failed' WHERE id=?", (user_message_id,))
+                            db.execute(
+                                "INSERT INTO messages(chat_id,role,content,status) VALUES(?,?,?,?)",
+                                (chat_id, "assistant", "This response could not be completed. Check the AI provider and RAG index, then retry.", "failed")
+                            )
+                    yield sse("error", {"message": "AI generation failed. Check the configured AI provider and RAG index, then retry."})
 
     return StreamingResponse(generate(), media_type="text/event-stream", headers={
         "Cache-Control": "no-cache, no-transform", "Connection": "keep-alive", "X-Accel-Buffering": "no"
     })
+
+
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run("app:app", host=os.getenv("HOST", "127.0.0.1"),
+                port=int(os.getenv("PORT", "8000")), reload=False)

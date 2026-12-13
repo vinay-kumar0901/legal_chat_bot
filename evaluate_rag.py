@@ -1,268 +1,130 @@
+"""Evaluate retrieval against human-verified references using normalized identifiers."""
+from __future__ import annotations
 
-import json
 import csv
+import json
+import math
+import re
+import unicodedata
 from pathlib import Path
-from collections import defaultdict
-
-from search_rag import search_legal_documents
 
 
-# -----------------------------------------
-# CONFIGURATION
-# -----------------------------------------
-
-EVALUATION_FILE = Path("evaluation_dataset.jsonl")
-OUTPUT_FILE = Path("rag_evaluation_results.csv")
-
+BASE_DIR = Path(__file__).resolve().parent
+EVALUATION_FILE = BASE_DIR / "evaluation_dataset.jsonl"
+OUTPUT_FILE = BASE_DIR / "rag_evaluation_results.csv"
 K = 5
 
 
-# -----------------------------------------
-# EXTRACT LEGAL REFERENCES
-# -----------------------------------------
+def normalize_reference(value) -> str:
+    """Normalize formatting differences without guessing statute/section equivalence."""
+    value = unicodedata.normalize("NFKC", str(value or "")).lower().strip()
+    value = re.sub(r"\bsection\s+no\.?\s*", "section ", value)
+    value = re.sub(r"\bsec\.?\s*", "section ", value)
+    value = re.sub(r"\s+", " ", value)
+    value = re.sub(r"[^\w]+", " ", value, flags=re.UNICODE)
+    value = re.sub(r"\s+", " ", value).strip()
+    if value.startswith("the "):
+        value = value[4:]
+    return value
+
 
 def extract_reference(item):
-    """
-    Extract the legal reference from a retrieved result.
-
-    Adjust the keys below if your search_rag.py
-    returns a different metadata structure.
-    """
-
     if isinstance(item, str):
         return item.strip()
-
     if isinstance(item, dict):
-
-        possible_keys = [
-            "Jurisdictional Reference",
-            "jurisdictional_reference",
-            "reference",
-            "legal_reference",
-            "source",
-            "id"
-        ]
-
-        for key in possible_keys:
+        for key in ("Jurisdictional Reference", "jurisdictional_reference", "reference",
+                    "legal_reference", "source", "id"):
             if item.get(key) is not None:
                 return str(item[key]).strip()
-
-        # Check nested metadata
         metadata = item.get("metadata", {})
-
         if isinstance(metadata, dict):
-            for key in possible_keys:
+            for key in ("Jurisdictional Reference", "jurisdictional_reference", "reference",
+                        "legal_reference", "source", "id"):
                 if metadata.get(key) is not None:
                     return str(metadata[key]).strip()
+    raise ValueError(f"Could not extract legal reference from result: {item!r}")
 
-    raise ValueError(
-        "Could not extract legal reference from result: "
-        + repr(item)
-    )
-
-
-# -----------------------------------------
-# RETRIEVE DOCUMENTS
-# -----------------------------------------
 
 def retrieve_documents(question):
-
-    results = search_legal_documents(question)
-
-    # If your search function returns a dictionary,
-    # extract its result list.
+    from search_rag import search_legal_documents
+    results = search_legal_documents(question, top_k=max(K, 10))
     if isinstance(results, dict):
+        results = next((results[key] for key in ("sources", "results", "documents") if key in results), [])
+    return [extract_reference(item) for item in (results or [])]
 
-        for key in ["sources", "results", "documents"]:
-            if key in results:
-                results = results[key]
-                break
-
-    if results is None:
-        return []
-
-    return [
-        extract_reference(item)
-        for item in results
-    ]
-
-
-# -----------------------------------------
-# EVALUATION METRICS
-# -----------------------------------------
 
 def precision_at_k(retrieved, relevant, k):
-
-    retrieved_k = retrieved[:k]
-
-    if k == 0:
-        return 0.0
-
-    relevant_count = sum(
-        1 for item in retrieved_k
-        if item in relevant
-    )
-
-    return relevant_count / k
+    return sum(normalize_reference(x) in relevant for x in retrieved[:k]) / k if k > 0 else 0.0
 
 
 def recall_at_k(retrieved, relevant, k):
-
     if not relevant:
         return 0.0
-
-    retrieved_k = retrieved[:k]
-
-    relevant_count = sum(
-        1 for item in retrieved_k
-        if item in relevant
-    )
-
-    return relevant_count / len(relevant)
+    return sum(normalize_reference(x) in relevant for x in retrieved[:k]) / len(relevant)
 
 
 def hit_rate_at_k(retrieved, relevant, k):
-
-    retrieved_k = retrieved[:k]
-
-    return float(
-        any(item in relevant for item in retrieved_k)
-    )
+    return float(any(normalize_reference(x) in relevant for x in retrieved[:k]))
 
 
 def reciprocal_rank(retrieved, relevant):
-
-    for rank, item in enumerate(retrieved, start=1):
-
-        if item in relevant:
+    for rank, item in enumerate(retrieved[:K], start=1):
+        if normalize_reference(item) in relevant:
             return 1 / rank
-
     return 0.0
 
 
 def ndcg_at_k(retrieved, relevant, k):
-
-    retrieved_k = retrieved[:k]
-
-    dcg = 0.0
-
-    for rank, item in enumerate(retrieved_k, start=1):
-
-        if item in relevant:
-            dcg += 1 / __import__("math").log2(rank + 1)
-
-    ideal_relevant = min(len(relevant), k)
-
-    idcg = sum(
-        1 / __import__("math").log2(rank + 1)
-        for rank in range(1, ideal_relevant + 1)
+    dcg = sum(
+        1 / math.log2(rank + 1)
+        for rank, item in enumerate(retrieved[:k], start=1)
+        if normalize_reference(item) in relevant
     )
-
+    ideal_count = min(len(relevant), k)
+    idcg = sum(1 / math.log2(rank + 1) for rank in range(1, ideal_count + 1))
     return dcg / idcg if idcg else 0.0
 
 
-# -----------------------------------------
-# RUN EVALUATION
-# -----------------------------------------
-
 def evaluate_rag():
-
     if not EVALUATION_FILE.exists():
         raise FileNotFoundError(
-            f"Missing evaluation file: {EVALUATION_FILE}"
+            f"Missing {EVALUATION_FILE.name}. Copy evaluation_dataset.example.jsonl, "
+            "then replace every example with human-verified questions and references."
         )
-
-    results = []
-
-    with open(EVALUATION_FILE, "r", encoding="utf-8") as file:
-
-        for line_number, line in enumerate(file, start=1):
-
+    rows = []
+    with EVALUATION_FILE.open(encoding="utf-8") as handle:
+        for line_number, line in enumerate(handle, start=1):
             if not line.strip():
                 continue
-
-            test_case = json.loads(line)
-
-            question = test_case["question"]
-
-            relevant = set(
-                str(ref).strip()
-                for ref in test_case["relevant_refs"]
-            )
-
-            print(f"\nEvaluating question {line_number}:")
-            print(question)
-
+            case = json.loads(line)
+            question = str(case.get("question", "")).strip()
+            refs = case.get("relevant_refs")
+            if not question or not isinstance(refs, list) or not refs:
+                raise ValueError(f"Line {line_number}: question and non-empty relevant_refs are required.")
+            relevant = {normalize_reference(ref) for ref in refs if normalize_reference(ref)}
             retrieved = retrieve_documents(question)
-
-            p = precision_at_k(retrieved, relevant, K)
-            r = recall_at_k(retrieved, relevant, K)
-            h = hit_rate_at_k(retrieved, relevant, K)
-            mrr = reciprocal_rank(retrieved, relevant)
-            ndcg = ndcg_at_k(retrieved, relevant, K)
-
-            row = {
-                "question": question,
-                "relevant_refs": ", ".join(sorted(relevant)),
-                "retrieved_refs": ", ".join(retrieved),
-                f"precision@{K}": p,
-                f"recall@{K}": r,
-                f"hit_rate@{K}": h,
-                "MRR": mrr,
-                f"nDCG@{K}": ndcg
-            }
-
-            results.append(row)
-
-            print("Retrieved:", retrieved)
-            print(f"Precision@{K}: {p:.3f}")
-            print(f"Recall@{K}: {r:.3f}")
-            print(f"MRR: {mrr:.3f}")
-            print(f"nDCG@{K}: {ndcg:.3f}")
-
-    if not results:
+            p, r = precision_at_k(retrieved, relevant, K), recall_at_k(retrieved, relevant, K)
+            h, mrr, ndcg = hit_rate_at_k(retrieved, relevant, K), reciprocal_rank(retrieved, relevant), ndcg_at_k(retrieved, relevant, K)
+            rows.append({
+                "question": question, "relevant_refs": " | ".join(refs),
+                "retrieved_refs": " | ".join(retrieved),
+                f"precision@{K}": p, f"recall@{K}": r,
+                f"hit_rate@{K}": h, "MRR": mrr, f"nDCG@{K}": ndcg,
+            })
+            print(f"\nQ{line_number}: {question}\nRetrieved: {retrieved}")
+            print(f"P@{K}={p:.3f} R@{K}={r:.3f} Hit={h:.3f} MRR={mrr:.3f} nDCG={ndcg:.3f}")
+    if not rows:
         raise ValueError("No evaluation questions found.")
-
-    # Save individual question results
-    with open(
-        OUTPUT_FILE,
-        "w",
-        newline="",
-        encoding="utf-8"
-    ) as file:
-
-        writer = csv.DictWriter(
-            file,
-            fieldnames=results[0].keys()
-        )
-
+    with OUTPUT_FILE.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, fieldnames=list(rows[0]))
         writer.writeheader()
-        writer.writerows(results)
-
-    # Calculate average metrics
-    metric_names = [
-        f"precision@{K}",
-        f"recall@{K}",
-        f"hit_rate@{K}",
-        "MRR",
-        f"nDCG@{K}"
-    ]
-
-    averages = {}
-
-    for metric in metric_names:
-
-        averages[metric] = sum(
-            row[metric] for row in results
-        ) / len(results)
-
+        writer.writerows(rows)
+    metrics = [f"precision@{K}", f"recall@{K}", f"hit_rate@{K}", "MRR", f"nDCG@{K}"]
     print("\n========== FINAL RAG EVALUATION ==========")
-
-    for metric, value in averages.items():
-        print(f"{metric}: {value:.4f}")
-
-    print("\nTotal questions:", len(results))
-    print("Results saved to:", OUTPUT_FILE)
+    for metric in metrics:
+        print(f"{metric}: {sum(row[metric] for row in rows) / len(rows):.4f}")
+    print(f"Total questions: {len(rows)}")
+    print(f"Results saved to: {OUTPUT_FILE}")
 
 
 if __name__ == "__main__":
