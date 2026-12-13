@@ -268,10 +268,19 @@ Review the Actions log and repository diff before relying on the result. The rep
 
 Python · FastAPI · Ollama · LangChain · Sentence Transformers · FAISS · BM25 · CrossEncoder · SQLite · Pandas · NumPy · Tesseract OCR · HTML/CSS/JavaScript · Google Colab
 
-## December 2026 Colab send-button fix
+## If the Send button appears not to submit a question (Google Colab)
 
-The current frontend handles chat creation and request submission inside one visible error boundary. A failure while creating the first chat is now shown in the page instead of silently preventing the question from being sent. Streaming errors preserve the typed question for retry.
+The web interface now reports errors that occur while creating the first chat, opening the
+streaming request, or parsing the streamed response. The status area also distinguishes an
+available Ollama model from a missing FAISS index.
 
-The Colab notebook also sets `LEGALGPT_ALLOW_COLAB_PROXY=true`. This narrowly permits HTTPS origins ending in `.prod.r.colab.dev` for state-changing requests when running behind the Google Colab proxy. The setting is disabled by default outside the Colab notebook, and unrelated cross-origin requests remain blocked.
+1. Refresh the Colab proxy tab after restarting the FastAPI server.
+2. Check the status text at the top-right. If it says the RAG index is missing, run:
+   `python Cleaned_data.py` followed by `python build_index.py` from the project directory.
+3. Confirm `/healthz` reports `ai_available: true` and `rag_index_available: true`.
+4. Enter a question and click the green Send button once. The question should appear immediately,
+   followed by a Thinking/search status and streamed answer tokens.
+5. If the status shows an error, read the visible message and the Colab server cell output.
 
-After uploading this ZIP, rerun the Colab setup/startup cells so the updated notebook environment and backend code are active. Then hard-refresh the LegalGPT browser tab before testing.
+The frontend now catches chat-creation failures instead of allowing an unhandled JavaScript
+rejection to leave the typed question sitting in the composer with no explanation.

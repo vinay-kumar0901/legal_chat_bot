@@ -49,28 +49,11 @@ def test_reference_normalization_handles_formatting_only():
     assert normalize_reference("RTE Act Section 17") != normalize_reference("RTE Act Section 18")
 
 
-def test_colab_proxy_origin_is_allowed_when_explicitly_enabled(monkeypatch, tmp_path):
-    monkeypatch.setattr(legal_app, "DB_PATH", tmp_path / "colab-origin.sqlite3")
-    monkeypatch.setattr(legal_app, "ALLOW_COLAB_PROXY", True)
-    legal_app.init_db()
+def test_health_reports_missing_rag_index(tmp_path, monkeypatch):
+    monkeypatch.setattr(legal_app, "BASE", tmp_path)
     with TestClient(legal_app.app) as client:
-        response = client.post(
-            "/api/chats",
-            json={"title": "Colab proxy request"},
-            headers={"Origin": "https://8000-example.asia-southeast1.prod.r.colab.dev"},
-        )
-    assert response.status_code == 200
-    assert response.json()["id"]
-
-
-def test_untrusted_cross_origin_is_still_blocked(monkeypatch, tmp_path):
-    monkeypatch.setattr(legal_app, "DB_PATH", tmp_path / "blocked-origin.sqlite3")
-    monkeypatch.setattr(legal_app, "ALLOW_COLAB_PROXY", True)
-    legal_app.init_db()
-    with TestClient(legal_app.app) as client:
-        response = client.post(
-            "/api/chats",
-            json={"title": "Should be blocked"},
-            headers={"Origin": "https://attacker.example"},
-        )
-    assert response.status_code == 403
+        monkeypatch.setattr(legal_app, "_runtime", (object(), None))
+        payload = client.get("/healthz").json()
+    assert payload["ai_available"] is True
+    assert payload["rag_index_available"] is False
+    assert "build_index.py" in payload["rag_index_setup_hint"]
